@@ -78,7 +78,12 @@ class CaptureSnapshot:
             return CaptureHealth.DISCONNECTED
         if self.nonzero_samples == 0:
             return CaptureHealth.WAITING if hearing < NO_SIGNAL_SECONDS else CaptureHealth.SILENT
-        if self.last_signal_age is not None and self.last_signal_age > QUIET_SECONDS:
+        if self.last_signal_age is None:
+            # A replacement input that has sent no sound yet: a Bluetooth
+            # voice link coming back sends zeros first, and nothing said
+            # meanwhile is recorded.
+            return CaptureHealth.WAITING if listening < NO_SIGNAL_SECONDS else CaptureHealth.SILENT
+        if self.last_signal_age > QUIET_SECONDS:
             return CaptureHealth.QUIET
         return CaptureHealth.RECEIVING
 
@@ -145,7 +150,8 @@ class CaptureMeter:
         """A replacement stream is being opened mid-recording. Clearing the
         flag treats the new device as just opened: until its first buffer
         it gets the no-buffer deadline, which outlasts the helper's own, so
-        a slow replacement is repaired again rather than given up on."""
+        a slow replacement is repaired again rather than given up on; until
+        its first sound, the user is told to wait."""
         with self._lock:
             now = self._clock()
             if reconnecting:
@@ -154,6 +160,7 @@ class CaptureMeter:
             self._reconnecting_since = None
             self._opened = now
             self._last = None
+            self._last_signal = None
 
     def feed(self, pcm: bytes, overflow: bool = False) -> None:
         # An empty callback isn't evidence that an audio route is working.

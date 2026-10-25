@@ -32,6 +32,11 @@ NO_AUDIO_SECONDS = 4.0
 # Bluetooth headsets send zeros while switching into headset mode (1.5-2.5 s
 # is normal). Far beyond that the route is broken and worth rebuilding once.
 SILENT_ROUTE_SECONDS = 6.0
+# A working microphone never sends exact zeros once it has sent sound; its
+# noise floor alone is above zero. A Bluetooth headset does when its voice
+# link drops mid-recording: macOS keeps the stream running, pads it with
+# silence, and brings the link back only when the input is opened again.
+DROPPED_ROUTE_SECONDS = 0.5
 MAX_REOPENS = 2
 POLL_SECONDS = 0.02
 
@@ -54,7 +59,10 @@ def route_failed(snapshot: CaptureSnapshot, listening: float,
         return listening > NO_AUDIO_SECONDS
     if snapshot.last_frame_age is not None and snapshot.last_frame_age > STALL_SECONDS:
         return True
-    return snapshot.nonzero_samples == nonzero_at_open and listening > SILENT_ROUTE_SECONDS
+    if snapshot.nonzero_samples == nonzero_at_open:
+        return listening > SILENT_ROUTE_SECONDS
+    # This stream has sent sound, so the last of it is this stream's own.
+    return snapshot.last_signal_age is not None and snapshot.last_signal_age > DROPPED_ROUTE_SECONDS
 
 
 class RequestReader:

@@ -969,3 +969,47 @@ logged `Client Has Bypassed Offloads` and an empty negotiation.
 The CoreAudio calls in `recorder.py` (default input, built-in microphones,
 the bypass) now share one declaration of their C signatures and one device
 list.
+
+## 1.1.3 A Bluetooth voice link that drops mid-dictation — October 24, 2026
+
+Measured from source on this Mac (M3 Pro, macOS 15.8.1). 703 tests.
+
+### Suppression is gone; the remaining cut is the link itself
+
+Every AirPods recording since 1.1.2 (eight, 13 minutes) has 0 % of 10 ms
+frames below -75 dBFS, against 78–89 % before: the noise suppression bypass
+holds. One dictation this morning (10:23, 11 s, "No speech detected") had
+sound for 3.85 s and then 7.2 s of exact zeros while buffers kept arriving.
+bluetoothd logged `Received voice disconnection event` for the AirPods at
+that moment, and coreaudiod `Injecting silent Audio` until the stop: the
+voice link (SCO) was torn down mid-recording and nothing brought it back.
+The AirPods were in both ears and the Mac kept ownership of them.
+
+The start of that dictation differed from the good ones: during the
+start/stop/start CoreAudio makes while switching the AirPods into headset
+mode, it also sent `Send Handsfree Stop Message to bluetoothd`, and
+bluetoothd carried out that stop 3.8 s later (`Cleaning up virtual call`)
+on the link it had just created. Good starts show only `Request eSCO
+creation`. A race in macOS's Bluetooth audio, not in Maramax; any app using
+the AirPods microphone can meet it.
+
+### Recovery
+
+`route_failed` now also rebuilds a stream that has sent sound and then 0.5 s
+of exact zeros (`DROPPED_ROUTE_SECONDS`). Over the archive, every run of
+exact zeros of 50 ms or more lies at the start of a capture (the headset
+connecting), so speech pauses never trigger it. Reopening the input is what
+starts a new voice link; until the replacement sends sound the bar says
+"Don’t speak yet" in orange, so the words lost are those spoken in the
+half second before the drop was noticed and the 1–2.5 s the link takes to come
+back, instead of everything after the drop.
+
+On the AirPods, `AudioRecorder.reopen()` in the middle of a live recording
+took 0.18 s and left 0.06 s of zeros before sound resumed, so a reopen that
+was not needed costs almost nothing; that is why the threshold is half a
+second rather than longer.
+
+### Still to verify on real hardware
+
+A drop recovered in a real AirPods dictation: the race could not be
+triggered on demand.

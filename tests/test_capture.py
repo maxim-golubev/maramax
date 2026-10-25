@@ -134,6 +134,7 @@ def test_helper_repairs_a_route_before_the_app_gives_up_on_it():
     assert audio_worker.STALL_SECONDS < capture.STALLED_SECONDS
     assert audio_worker.NO_AUDIO_SECONDS < capture.NO_FRAME_SECONDS
     assert audio_worker.SILENT_ROUTE_SECONDS < capture.NO_SIGNAL_SECONDS
+    assert audio_worker.DROPPED_ROUTE_SECONDS < capture.QUIET_SECONDS
 
     # A route that only ever delivers zeros: the helper rebuilds it after
     # SILENT_ROUTE_SECONDS, and until then the app is still waiting rather
@@ -183,6 +184,44 @@ def test_route_failure_is_judged_on_what_the_current_stream_delivered():
     replaced = meter.snapshot()
     assert not route_failed(replaced, 1.6, replaced.callbacks, replaced.nonzero_samples)  # New stream, fair wait.
     assert route_failed(replaced, 4.1, replaced.callbacks, replaced.nonzero_samples)
+
+
+def test_a_voice_link_that_drops_to_zeros_after_sound_is_rebuilt():
+    """AirPods whose voice link drops mid-dictation: buffers keep arriving,
+    every one of them exact zeros (measured on this Mac, October 24)."""
+    from parakeet_dictation.audio_worker import DROPPED_ROUTE_SECONDS, route_failed
+
+    now = [0.0]
+    meter = CaptureMeter(clock=lambda: now[0])
+    meter.mark_open()
+    meter.feed(np.array([40, -35] * 256, dtype="<i2").tobytes())  # A quiet room, never exact zeros.
+    while now[0] < DROPPED_ROUTE_SECONDS - 0.05:
+        now[0] += 0.032
+        meter.feed(bytes(1024))
+    assert not route_failed(meter.snapshot(), now[0], 0, 0)       # A pause is not a drop yet.
+    now[0] += 0.1
+    meter.feed(bytes(1024))
+    assert route_failed(meter.snapshot(), now[0], 0, 0)
+    # A replacement is judged on its own sound: its first zeros are the
+    # link connecting (SILENT_ROUTE_SECONDS), not a drop.
+    replaced = meter.snapshot()
+    assert not route_failed(replaced, 2.5, replaced.callbacks - 1, replaced.nonzero_samples)
+
+
+def test_the_user_waits_until_a_replacement_input_sends_sound():
+    now = [0.0]
+    meter = CaptureMeter(clock=lambda: now[0])
+    meter.mark_open()
+    meter.feed(b"\x10\x00" * 512)
+    now[0] = 5
+    meter.set_reconnecting(True)
+    now[0] = 5.3
+    meter.set_reconnecting(False)
+    now[0] = 6
+    meter.feed(bytes(1024))                    # The link coming back: zeros.
+    assert meter.snapshot().health == CaptureHealth.WAITING
+    meter.feed(b"\x10\x00" * 512)
+    assert meter.snapshot().health == CaptureHealth.RECEIVING
 
 
 def test_meter_moves_for_quiet_and_loud_microphones():

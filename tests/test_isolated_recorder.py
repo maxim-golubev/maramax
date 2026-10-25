@@ -26,6 +26,7 @@ STATE = {"devices": ["MacBook Pro Microphone", "AirPods"], "default": 1, "opens"
 VANISH_AFTER = %(vanish_after)d   # buffers the first stream delivers before its device disappears
 MUTE_FIRST = %(mute_first)d       # the first stream opens but never delivers
 DEFAULT_MOVES = %(default_moves)d # the system default input changes before the second request
+ZEROS_AFTER = %(zeros_after)d     # buffers of sound the first stream delivers before only zeros (a dropped voice link)
 
 class Stream:
     def __init__(self, callback, index):
@@ -40,7 +41,8 @@ class Stream:
                     STATE["devices"], STATE["default"] = ["MacBook Pro Microphone"], 0
                 time.sleep(0.01)
                 continue
-            sample = bytes([self.index + 1, 0])
+            dropped = self.first and ZEROS_AFTER and sent >= ZEROS_AFTER
+            sample = bytes([0 if dropped else self.index + 1, 0])
             if self.callback(sample * 512, 512, {}, 0)[1] == m.paComplete:
                 break
             sent += 1
@@ -83,10 +85,10 @@ main()
 '''
 
 
-def helper(vanish_after=0, mute_first=False, leaks_session=False, default_moves=False):
+def helper(vanish_after=0, mute_first=False, leaks_session=False, default_moves=False, zeros_after=0):
     return [sys.executable, '-u', '-c', FAKE_AUDIO % {
         "vanish_after": vanish_after, "mute_first": int(mute_first), "leaks_session": int(leaks_session),
-        "default_moves": int(default_moves)}]
+        "default_moves": int(default_moves), "zeros_after": zeros_after}]
 
 
 def recorder_for(tmp_path, cmd, device=None, prefer_builtin=True, **kwargs):
@@ -406,6 +408,25 @@ def test_recording_continues_on_another_input_when_the_device_vanishes(tmp_path)
     assert recorder.last_error is None
     assert set(pcm[::2]) == {1, 2}  # Both devices' audio, in one recording.
     assert pcm[:2] == b'\x02\x00' and pcm[-2:] == b'\x01\x00'
+    recorder.cleanup()
+
+
+def test_a_dropped_voice_link_is_reopened_on_the_same_microphone(tmp_path):
+    recorder = recorder_for(tmp_path, helper(zeros_after=40), prefer_builtin=False)
+    assert recorder.start()
+
+    def sound_again():
+        captured = b"".join(recorder.frames)
+        return b"\x00\x00" in captured and captured.endswith(b"\x02\x00")
+
+    assert wait_for(sound_again, timeout=6)  # Sound, zeros, then the reopened stream's sound.
+    assert recorder.capture_snapshot().health == "receiving"
+    assert recorder.capture_snapshot().device_name == "AirPods"
+    pcm = recorder.stop()
+    assert recorder.last_error is None
+    samples = pcm[::2]
+    first_zero = samples.index(0)
+    assert set(samples[:first_zero]) == {2} and samples[-1] == 2  # Sound before the drop and after it.
     recorder.cleanup()
 
 
