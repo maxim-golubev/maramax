@@ -54,6 +54,7 @@ def recorder(monkeypatch):
     monkeypatch.setattr(module, "builtin_input_names", lambda: {"MacBook Pro Microphone"})
     # And never asks this Mac's real audio devices for anything.
     monkeypatch.setattr(module, "bypass_device_noise_suppression", lambda: None)
+    monkeypatch.setattr(module, "bluetooth_companion_outputs", dict)
     instance = module.AudioRecorder()
     yield instance
     instance.cleanup()
@@ -220,3 +221,78 @@ def test_reopen_after_an_abandoned_session_fails_with_the_reason(recorder):
 def test_clean_shutdown_reports_portaudio_released(recorder):
     assert recorder.start()
     assert recorder.cleanup() is True
+
+
+def test_bluetooth_companions_pairs_each_headset_by_hardware_uid():
+    blue = module._four_char_code("blue")
+    blea = module._four_char_code("blea")
+    bltn = module._four_char_code("bltn")
+    ccwd = module._four_char_code("ccwd")
+    devices = [
+        (bltn, True, False, "MacBook Pro Microphone", "BuiltInMicrophoneDevice"),
+        (bltn, False, True, "MacBook Pro Speakers", "BuiltInSpeakerDevice"),
+        (ccwd, True, False, "iPhone Microphone", "77309C0A:input"),
+        (blue, True, False, "Maxim's AirPods Pro", "F0-04-E1-BC-48-99:input"),
+        (blue, False, True, "Maxim's AirPods Pro", "F0-04-E1-BC-48-99:output"),
+        (blea, True, False, "Travel Buds Mic", "AA-BB-CC-DD-EE-FF:input"),
+        (blea, False, True, "Travel Buds Audio", "AA-BB-CC-DD-EE-FF:output"),
+        (blue, True, False, "Mic Only Headset", "11-22-33-44-55-66:input"),
+    ]
+    assert module.bluetooth_companions(devices) == {
+        "Maxim's AirPods Pro": "Maxim's AirPods Pro",
+        "Travel Buds Mic": "Travel Buds Audio",
+    }
+
+
+def test_bluetooth_input_keeps_silent_companion_output_open_across_capture_and_rearm(recorder, monkeypatch):
+    catalog = [
+        {"index": 0, "name": "MacBook Pro Microphone", "maxInputChannels": 1, "maxOutputChannels": 0},
+        {"index": 1, "name": "AirPods", "maxInputChannels": 1, "maxOutputChannels": 0, "defaultSampleRate": 24000.0},
+        {"index": 2, "name": "AirPods", "maxInputChannels": 0, "maxOutputChannels": 2, "defaultSampleRate": 24000.0},
+    ]
+    monkeypatch.setattr(FakeAudio, "get_device_count", lambda self: len(catalog))
+    monkeypatch.setattr(FakeAudio, "get_device_info_by_index", lambda self, i: catalog[i])
+    monkeypatch.setattr(module, "bluetooth_companion_outputs", lambda: {"AirPods": "AirPods"})
+
+    recorder.device_name = "AirPods"
+    assert recorder.start()
+    assert len(FakeAudio.opens) == 2
+    in_open, out_open = FakeAudio.opens
+    assert in_open["input"] is True and in_open["input_device_index"] == 1
+    assert out_open["output"] is True and out_open["output_device_index"] == 2 and out_open["rate"] == 24000
+
+    companion = recorder._output_stream
+    assert companion is not None and companion.active
+    assert companion.callback(None, 512, {}, 0) == (bytes(1024), module.pyaudio.paContinue)
+
+    assert recorder.rearm()
+    assert recorder._output_stream is companion and companion.active
+    assert companion.callback(None, 256, {}, 0) == (bytes(512), module.pyaudio.paContinue)
+
+    recorder.stop()
+    assert not companion.active and recorder._output_stream is None
+    assert companion.callback(None, 256, {}, 0) == (bytes(512), module.pyaudio.paComplete)
+
+
+def test_unavailable_bluetooth_companion_output_never_blocks_recording(recorder, monkeypatch):
+    catalog = [
+        {"index": 0, "name": "AirPods", "maxInputChannels": 1, "maxOutputChannels": 0},
+        {"index": 1, "name": "AirPods", "maxInputChannels": 0, "maxOutputChannels": 2},
+    ]
+    monkeypatch.setattr(FakeAudio, "get_device_count", lambda self: len(catalog))
+    monkeypatch.setattr(FakeAudio, "get_device_info_by_index", lambda self, i: catalog[i])
+    monkeypatch.setattr(module, "bluetooth_companion_outputs", lambda: {"AirPods": "AirPods"})
+
+    original_open = FakeAudio.open
+
+    def fail_on_output(self, **kwargs):
+        if kwargs.get("output"):
+            raise OSError("Companion output busy")
+        return original_open(self, **kwargs)
+
+    monkeypatch.setattr(FakeAudio, "open", fail_on_output)
+    recorder.device_name = "AirPods"
+    assert recorder.start()
+    assert recorder._output_stream is None
+    recorder._stream.callback(b"\x03\x00" * 512, 512, {}, 0)
+    assert recorder.stop() == b"\x03\x00" * 512

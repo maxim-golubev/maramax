@@ -257,3 +257,52 @@ def test_a_route_sending_only_zeros_is_called_silent_whatever_input_replaced_it(
         meter.feed(b"\x00\x00" * 512)
     assert meter.snapshot().health == CaptureHealth.SILENT
 
+
+def test_route_action_stops_after_reopen_limit_only_when_sound_had_arrived():
+    from parakeet_dictation.audio_worker import MAX_REOPENS, RouteAction, route_action
+
+    now = [0.0]
+    meter = CaptureMeter(clock=lambda: now[0])
+    meter.mark_open()
+    for _ in range(70):
+        now[0] += 0.1
+        meter.feed(bytes(1024))
+    silent = meter.snapshot()
+    assert route_action(silent, now[0], 0, 0, 0) is RouteAction.REOPEN
+    assert route_action(silent, now[0], 0, 0, MAX_REOPENS - 1) is RouteAction.REOPEN
+    # Never sent sound: keep open so CaptureHealth.SILENT stands rather than blaming a drop.
+    assert route_action(silent, now[0], 0, 0, MAX_REOPENS) is RouteAction.KEEP
+
+    meter.feed(b"\x10\x00" * 512)
+    at_reopen = meter.snapshot()
+    for _ in range(10):
+        now[0] += 0.1
+        meter.feed(bytes(1024))
+    dropped = meter.snapshot()
+    assert route_action(dropped, 1.0, at_reopen.callbacks, at_reopen.nonzero_samples - 512, 0) is RouteAction.REOPEN
+    assert route_action(dropped, 1.0, at_reopen.callbacks, at_reopen.nonzero_samples - 512,
+                        MAX_REOPENS) is RouteAction.STOP
+    assert route_action(dropped, 1.0, at_reopen.callbacks, at_reopen.nonzero_samples - 512,
+                        MAX_REOPENS + 1) is RouteAction.KEEP
+
+
+def test_stream_delivering_rejects_warm_stream_whose_voice_link_dropped_to_zeros():
+    from parakeet_dictation.audio_worker import DROPPED_ROUTE_SECONDS, STALL_SECONDS, stream_delivering
+
+    now = [0.0]
+    meter = CaptureMeter(clock=lambda: now[0])
+    meter.mark_open()
+    assert not stream_delivering(meter.snapshot())
+
+    meter.feed(b"\x10\x00" * 512)
+    assert stream_delivering(meter.snapshot())
+
+    now[0] += DROPPED_ROUTE_SECONDS + 0.1
+    meter.feed(bytes(1024))  # Buffers still arrive every 32 ms, but only exact zeros.
+    assert not stream_delivering(meter.snapshot())
+
+    meter.feed(b"\x10\x00" * 512)
+    assert stream_delivering(meter.snapshot())
+    now[0] += STALL_SECONDS
+    assert not stream_delivering(meter.snapshot())
+

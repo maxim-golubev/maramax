@@ -27,6 +27,7 @@ VANISH_AFTER = %(vanish_after)d   # buffers the first stream delivers before its
 MUTE_FIRST = %(mute_first)d       # the first stream opens but never delivers
 DEFAULT_MOVES = %(default_moves)d # the system default input changes before the second request
 ZEROS_AFTER = %(zeros_after)d     # buffers of sound the first stream delivers before only zeros (a dropped voice link)
+ZEROS_EVERY = %(zeros_every)d     # buffers of sound every stream delivers before only zeros
 
 class Stream:
     def __init__(self, callback, index):
@@ -41,7 +42,7 @@ class Stream:
                     STATE["devices"], STATE["default"] = ["MacBook Pro Microphone"], 0
                 time.sleep(0.01)
                 continue
-            dropped = self.first and ZEROS_AFTER and sent >= ZEROS_AFTER
+            dropped = (self.first and ZEROS_AFTER and sent >= ZEROS_AFTER) or (ZEROS_EVERY and sent >= ZEROS_EVERY)
             sample = bytes([0 if dropped else self.index + 1, 0])
             if self.callback(sample * 512, 512, {}, 0)[1] == m.paComplete:
                 break
@@ -67,6 +68,7 @@ import parakeet_dictation.recorder as recorder
 recorder.lid_closed = lambda: False  # Independent of this Mac's real lid,
 recorder.builtin_input_names = lambda: {"MacBook Pro Microphone"}  # and of its microphones.
 recorder.bypass_device_noise_suppression = lambda: None  # Never touches this Mac's real audio devices.
+recorder.bluetooth_companion_outputs = dict
 REQUESTS = []
 
 def default_input_device():  # What CoreAudio would say; PortAudio's copy is STATE.
@@ -85,10 +87,10 @@ main()
 '''
 
 
-def helper(vanish_after=0, mute_first=False, leaks_session=False, default_moves=False, zeros_after=0):
+def helper(vanish_after=0, mute_first=False, leaks_session=False, default_moves=False, zeros_after=0, zeros_every=0):
     return [sys.executable, '-u', '-c', FAKE_AUDIO % {
         "vanish_after": vanish_after, "mute_first": int(mute_first), "leaks_session": int(leaks_session),
-        "default_moves": int(default_moves), "zeros_after": zeros_after}]
+        "default_moves": int(default_moves), "zeros_after": zeros_after, "zeros_every": zeros_every}]
 
 
 def recorder_for(tmp_path, cmd, device=None, prefer_builtin=True, **kwargs):
@@ -427,6 +429,36 @@ def test_a_dropped_voice_link_is_reopened_on_the_same_microphone(tmp_path):
     samples = pcm[::2]
     first_zero = samples.index(0)
     assert set(samples[:first_zero]) == {2} and samples[-1] == 2  # Sound before the drop and after it.
+    recorder.cleanup()
+
+
+def test_voice_link_that_keeps_dropping_past_reopen_limit_ends_without_switching_to_builtin(tmp_path):
+    recorder = recorder_for(tmp_path, helper(zeros_every=25), prefer_builtin=False)
+    assert recorder.start()
+    assert wait_for(lambda: recorder.last_error is not None, timeout=8)
+    assert "AirPods stopped delivering sound" in str(recorder.last_error)
+    assert recorder.capture_snapshot().device_name == "AirPods"
+    pcm = recorder.stop()
+    samples = set(pcm[::2])
+    assert 2 in samples and 1 not in samples  # Kept AirPods speech; never fell through to built-in mic.
+    recorder.cleanup()
+
+
+def test_warm_stream_whose_voice_link_dropped_to_zeros_is_not_reused(tmp_path):
+    recorder = recorder_for(tmp_path, helper(zeros_after=120), prefer_builtin=False)
+    recorder.keep_warm_seconds = 5
+    assert recorder.start()
+    assert wait_for(lambda: recorder.capture_snapshot().audio_seconds > 0.05)
+    recorder.stop()  # Enters warm wait before the first stream's 120-buffer drop.
+    assert wait_for(recorder._accepting.is_set)
+    # In the warm window the first stream crosses 120 buffers and drops to exact
+    # zeros; _tend_warm_stream notices and retires the helper.
+    assert wait_for(lambda: recorder._process.poll() is not None, timeout=4)
+    assert recorder.start()
+    assert not recorder.warm_start
+    assert wait_for(lambda: recorder.capture_snapshot().audio_seconds > 0.05)
+    pcm = recorder.stop()
+    assert set(pcm[::2]) == {2}
     recorder.cleanup()
 
 

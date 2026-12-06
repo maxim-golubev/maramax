@@ -134,6 +134,42 @@ def default_input_device() -> int | None:
         return None
 
 
+_BLUETOOTH_TRANSPORTS = {_four_char_code("blue"), _four_char_code("blea")}
+
+
+def _device_string(core_audio: Any, cf: Any, device: int, selector: str) -> str | None:
+    """Read a CFString property that CoreAudio hands over to the caller."""
+    value = ctypes.c_void_p()
+    size = ctypes.c_uint32(ctypes.sizeof(value))
+    status = core_audio.AudioObjectGetPropertyData(
+        device, ctypes.byref(_address(selector)), 0, None, ctypes.byref(size), ctypes.byref(value))
+    if status != 0 or not value.value:
+        raise OSError(f"AudioObjectGetPropertyData({selector!r}) returned {status}")
+    try:
+        text = ctypes.create_string_buffer(1024)
+        return text.value.decode("utf-8") if cf.CFStringGetCString(value, text, len(text), 0x08000100) else None
+    finally:
+        cf.CFRelease(value)
+
+
+def bluetooth_companions(devices: list[tuple[int, bool, bool, str, str]]) -> dict[str, str]:
+    """Pair each Bluetooth input's name with its own headset's output name.
+
+    macOS exposes a Bluetooth headset as two CoreAudio devices sharing a
+    hardware UID prefix (`<address>:input` and `<address>:output`).
+    """
+    inputs: dict[str, str] = {}
+    outputs: dict[str, str] = {}
+    for transport, has_input, has_output, name, uid in devices:
+        if transport not in _BLUETOOTH_TRANSPORTS or not name or not uid:
+            continue
+        if has_input:
+            inputs[uid.removesuffix(":input")] = name
+        if has_output:
+            outputs[uid.removesuffix(":output")] = name
+    return {input_name: outputs[key] for key, input_name in inputs.items() if key in outputs}
+
+
 def builtin_input_names() -> set[str] | None:
     """The names of the Mac's own microphones as CoreAudio lists them (its
     transport type is built-in), in whatever language macOS is set to; None
@@ -145,39 +181,72 @@ def builtin_input_names() -> set[str] | None:
         cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
         cf.CFRelease.argtypes = [ctypes.c_void_p]
 
-        def read(device: int, selector: str, value) -> None:
-            size = ctypes.c_uint32(ctypes.sizeof(value))
-            status = core_audio.AudioObjectGetPropertyData(
-                device, ctypes.byref(_address(selector)), 0, None, ctypes.byref(size), ctypes.byref(value))
-            if status != 0:
-                raise OSError(f"AudioObjectGetPropertyData({selector!r}) returned {status}")
-
         names = set()
         for device in _audio_device_ids(core_audio):
             transport = ctypes.c_uint32(0)
             streams = ctypes.c_uint32(0)     # kAudioDevicePropertyStreams, input scope: bytes of stream ids
-            name = ctypes.c_void_p()
+            size = ctypes.c_uint32(ctypes.sizeof(transport))
             try:
-                read(device, "tran", transport)  # kAudioDevicePropertyTransportType
+                status = core_audio.AudioObjectGetPropertyData(
+                    device, ctypes.byref(_address("tran")), 0, None, ctypes.byref(size), ctypes.byref(transport))
+                if status != 0:
+                    raise OSError(f"AudioObjectGetPropertyData('tran') returned {status}")
                 core_audio.AudioObjectGetPropertyDataSize(
                     device, ctypes.byref(_address("stm#", "inpt")), 0, None, ctypes.byref(streams))
                 if transport.value != _four_char_code("bltn") or not streams.value:
                     continue
-                read(device, "lnam", name)       # kAudioObjectPropertyName: a CFString this call hands over
+                name = _device_string(core_audio, cf, device, "lnam")
             except OSError as exc:
                 logger.debug(f"Skipped audio device {device}: {exc}")  # Gone meanwhile, or not a device at all.
                 continue
-            try:
-                text = ctypes.create_string_buffer(1024)
-                if cf.CFStringGetCString(name, text, len(text), 0x08000100):  # UTF-8
-                    names.add(text.value.decode("utf-8"))
-            finally:
-                cf.CFRelease(name)
+            if name is not None:
+                names.add(name)
         return names
     except Exception as exc:
         # The English names are looked for instead (_find_builtin_index).
         logger.warning(f"Built-in microphones unavailable from CoreAudio: {exc}")
         return None
+
+
+def bluetooth_companion_outputs() -> dict[str, str]:
+    """For each Bluetooth input device, the name of its headset's output device."""
+    try:
+        core_audio = _core_audio()
+        cf = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+        devices: list[tuple[int, bool, bool, str, str]] = []
+        for device in _audio_device_ids(core_audio):
+            transport = ctypes.c_uint32(0)
+            in_streams = ctypes.c_uint32(0)
+            out_streams = ctypes.c_uint32(0)
+            size = ctypes.c_uint32(ctypes.sizeof(transport))
+            try:
+                status = core_audio.AudioObjectGetPropertyData(
+                    device, ctypes.byref(_address("tran")), 0, None, ctypes.byref(size), ctypes.byref(transport))
+                if status != 0:
+                    raise OSError(f"AudioObjectGetPropertyData('tran') returned {status}")
+                if transport.value not in _BLUETOOTH_TRANSPORTS:
+                    continue
+                core_audio.AudioObjectGetPropertyDataSize(
+                    device, ctypes.byref(_address("stm#", "inpt")), 0, None, ctypes.byref(in_streams))
+                core_audio.AudioObjectGetPropertyDataSize(
+                    device, ctypes.byref(_address("stm#", "outp")), 0, None, ctypes.byref(out_streams))
+                name = _device_string(core_audio, cf, device, "lnam")
+                uid = _device_string(core_audio, cf, device, "uid ")
+            except OSError as exc:
+                logger.debug(f"Skipped audio device {device}: {exc}")
+                continue
+            if name is not None and uid is not None:
+                devices.append((transport.value, bool(in_streams.value), bool(out_streams.value), name, uid))
+        return bluetooth_companions(devices)
+    except Exception as exc:
+        # Never lose audio: without the companion output stream, capture still
+        # works whenever CoreAudio feeds the Bluetooth downlink on its own.
+        logger.warning(f"Bluetooth companion outputs unavailable from CoreAudio: {exc}")
+        return {}
 
 
 def bypass_device_noise_suppression() -> None:
@@ -234,6 +303,7 @@ class AudioRecorder:
         self.start_generation = 0
         self._recording_thread: threading.Thread | None = None
         self._stream: Any = None
+        self._output_stream: Any = None
         self._state_lock = threading.Lock()
         self._stream_lock = threading.Lock()
         # Serializes use of the PyAudio instance (open/enumerate/reinit) so a
@@ -382,7 +452,7 @@ class AudioRecorder:
     def _start_record_loop(self) -> None:
         thread = threading.Thread(
             target=self._record_loop,
-            args=(self._stream, self.start_generation),
+            args=(self._stream, self._output_stream, self.start_generation),
             daemon=True,
         )
         with self._state_lock:
@@ -525,14 +595,30 @@ class AudioRecorder:
         self._stream_lock = threading.Lock()
         with self._stream_lock:
             self._stream = None
+            self._output_stream = None
         self.audio = pyaudio.PyAudio()
+
+    def _find_output_device(self, name: str) -> tuple[int, int] | None:
+        """PortAudio's (device index, sample rate) for a named output, if present."""
+        for i in range(self.audio.get_device_count()):
+            try:
+                device = self.audio.get_device_info_by_index(i)
+            except (IOError, OSError):
+                continue
+            if device.get("name") == name and device.get("maxOutputChannels", 0) > 0:
+                rate = device.get("defaultSampleRate")
+                return i, (int(rate) if isinstance(rate, (int, float)) and rate > 0 else SAMPLE_RATE)
+        return None
 
     def _open_stream(self) -> None:
         device_index = self._resolve_device_index()
         if device_index is None:
             device_index = int(self.audio.get_default_input_device_info()["index"])
         device_info = self.audio.get_device_info_by_index(device_index)
-        self.meter.device_name = str(device_info["name"])
+        input_name = str(device_info["name"])
+        self.meter.device_name = input_name
+        companion_name = bluetooth_companion_outputs().get(input_name)
+        companion = self._find_output_device(companion_name) if companion_name is not None else None
 
         # Captured, not read from self: if this stream is ever abandoned
         # (wedged close) and later comes back to life, its callback must not
@@ -551,6 +637,12 @@ class AudioRecorder:
 
             return (None, pyaudio.paComplete)
 
+        def silence(in_data, frame_count, time_info, status_flags):
+            del in_data, time_info, status_flags
+            flag = (pyaudio.paContinue if self.start_generation == generation and self.is_recording()
+                    else pyaudio.paComplete)
+            return (bytes(frame_count * CHANNELS * 2), flag)
+
         bypass_device_noise_suppression()
         with self._stream_lock:
             # PyAudio starts an input stream on open. Avoid a second start
@@ -564,8 +656,30 @@ class AudioRecorder:
                 stream_callback=callback,
                 input_device_index=device_index,
             )
+            self._output_stream = None
+            if companion is not None:
+                output_index, output_rate = companion
+                try:
+                    # AirPods on macOS 27 drop their HFP voice link ~3 s after
+                    # connect if CoreAudio sends zero downlink packets (which
+                    # happens when A2DP teardown races HFP startup). Keeping a
+                    # silent output stream open forces CoreAudio to feed the
+                    # Bluetooth downlink for the whole capture.
+                    self._output_stream = self.audio.open(
+                        format=pyaudio.paInt16,
+                        channels=CHANNELS,
+                        rate=output_rate,
+                        output=True,
+                        frames_per_buffer=FRAMES_PER_BUFFER,
+                        stream_callback=silence,
+                        output_device_index=output_index,
+                    )
+                except Exception as exc:
+                    # Never lose audio: the input stream is already open, and on
+                    # most opens CoreAudio feeds the Bluetooth downlink itself.
+                    logger.warning(f"Bluetooth companion output {companion_name} unavailable: {exc}")
 
-    def _record_loop(self, stream, generation: int) -> None:
+    def _record_loop(self, stream, output_stream, generation: int) -> None:
         # These references are captured BEFORE the thread is started. A loop
         # delayed by scheduling/driver locks cannot adopt a newer recording.
         if stream is None:
@@ -581,9 +695,10 @@ class AudioRecorder:
                 if generation == self.start_generation:
                     self.last_error = exc
         finally:
-            self._close_stream(expected=stream)
+            self._close_stream(expected=(stream, output_stream))
 
-    def _close_stream(self, timeout: float | None = None, expected: Any = None) -> bool:
+    def _close_stream(self, timeout: float | None = None,
+                      expected: tuple[Any, Any] | None = None) -> bool:
         # stop+close stay inside the lock: if another thread terminates the
         # audio session while we're between the two calls, PortAudio frees
         # the stream under us and close() aborts the process.
@@ -591,36 +706,41 @@ class AudioRecorder:
         # that must not block pass a timeout (bounds the acquire only; the
         # Pa calls themselves cannot be interrupted) and abandon the stream
         # when it can't be acquired.
-        # `expected` (the record loop's own stream) prevents a slow closer
+        # `expected` (the record loop's own streams) prevents a slow closer
         # from tearing down a *newer* recording's stream: on mismatch it
-        # closes only its own handle.
+        # closes only its own handles.
         lock = self._stream_lock
         if timeout is None:
             lock.acquire()
         elif not lock.acquire(timeout=timeout):
             return False
         try:
-            stream = self._stream
-            if expected is not None and stream is not expected:
+            if expected is not None and self._stream is not expected[0]:
                 # Our stream was already replaced or abandoned; its session
-                # is never terminated, so closing the local handle is safe.
-                stream = expected
+                # is never terminated, so closing the local handles is safe.
+                stream, output_stream = expected
             else:
+                stream, output_stream = self._stream, self._output_stream
                 self._stream = None
-            if stream is None:
-                return True
+                self._output_stream = None
 
-            # A stream whose device vanished raises from both calls; either
-            # way it is no longer ours to use, which is all that is wanted.
-            try:
-                stream.stop_stream()
-            except Exception as exc:
-                logger.debug(f"stop_stream on a dying stream: {exc}")
+            # Close companion output before input (reverse of open order) so
+            # Bluetooth tears down HFP once rather than switching output back
+            # to A2DP while input is still open.
+            for active in (output_stream, stream):
+                if active is None:
+                    continue
+                # A stream whose device vanished raises from both calls; either
+                # way it is no longer ours to use, which is all that is wanted.
+                try:
+                    active.stop_stream()
+                except Exception as exc:
+                    logger.debug(f"stop_stream on a dying stream: {exc}")
 
-            try:
-                stream.close()
-            except Exception as exc:
-                logger.debug(f"close on a dying stream: {exc}")
+                try:
+                    active.close()
+                except Exception as exc:
+                    logger.debug(f"close on a dying stream: {exc}")
             return True
         finally:
             lock.release()

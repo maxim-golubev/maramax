@@ -8,6 +8,7 @@ stops answering. The messages are defined in helper_protocol.py.
 from __future__ import annotations
 
 import base64
+from enum import StrEnum
 import os
 import queue
 import sys
@@ -63,6 +64,35 @@ def route_failed(snapshot: CaptureSnapshot, listening: float,
         return listening > SILENT_ROUTE_SECONDS
     # This stream has sent sound, so the last of it is this stream's own.
     return snapshot.last_signal_age is not None and snapshot.last_signal_age > DROPPED_ROUTE_SECONDS
+
+
+class RouteAction(StrEnum):
+    KEEP = "keep"
+    REOPEN = "reopen"
+    STOP = "stop"
+
+
+def route_action(snapshot: CaptureSnapshot, listening: float,
+                 callbacks_at_open: int, nonzero_at_open: int, reopens: int) -> RouteAction:
+    """What to do with the open stream now."""
+    if reopens > MAX_REOPENS or not route_failed(snapshot, listening, callbacks_at_open, nonzero_at_open):
+        return RouteAction.KEEP
+    if reopens < MAX_REOPENS:
+        return RouteAction.REOPEN
+    # All reopens have been used. A route that never sent sound at all
+    # (microphone permission denied) stays open so the app shows SILENT;
+    # one that had sound and died to zero buffers will never trigger the
+    # app's stall timer, so the helper ends the capture itself.
+    return RouteAction.STOP if snapshot.nonzero_samples > 0 else RouteAction.KEEP
+
+
+def stream_delivering(snapshot: CaptureSnapshot) -> bool:
+    """Whether an open stream is still delivering usable audio rather than stalled or zero-padded."""
+    if snapshot.last_frame_age is None or snapshot.last_frame_age >= STALL_SECONDS:
+        return False
+    return snapshot.nonzero_samples == 0 or (
+        snapshot.last_signal_age is not None and snapshot.last_signal_age < DROPPED_ROUTE_SECONDS
+    )
 
 
 class RequestReader:
@@ -150,8 +180,7 @@ class AudioHelper:
 
     @staticmethod
     def _stream_is_delivering(recorder: AudioRecorder) -> bool:
-        age = recorder.capture_snapshot().last_frame_age
-        return recorder.stream_active() and age is not None and age < STALL_SECONDS
+        return recorder.stream_active() and stream_delivering(recorder.capture_snapshot())
 
     def _tend_warm_stream(self) -> None:
         recorder = self.recorder
@@ -230,8 +259,9 @@ class AudioHelper:
                     break
                 self._forward(recorder)
                 snapshot = recorder.capture_snapshot()
-                if reopens < MAX_REOPENS and route_failed(
-                        snapshot, time.monotonic() - opened, callbacks_at_open, nonzero_at_open):
+                action = route_action(
+                    snapshot, time.monotonic() - opened, callbacks_at_open, nonzero_at_open, reopens)
+                if action is RouteAction.REOPEN:
                     send(Event.RECONNECTING)
                     reopened = recorder.reopen()
                     snapshot = recorder.capture_snapshot()
@@ -242,9 +272,12 @@ class AudioHelper:
                              error=str(recorder.last_error))
                     # One honest failure is enough: the app ends the recording
                     # with what was captured instead of showing a dead one.
-                    reopens = reopens + 1 if reopened else MAX_REOPENS
+                    reopens = reopens + 1 if reopened else MAX_REOPENS + 1
                     opened = time.monotonic()
                     callbacks_at_open, nonzero_at_open = snapshot.callbacks, snapshot.nonzero_samples
+                elif action is RouteAction.STOP:
+                    send(Event.ERROR, message=f"{snapshot.device_name} stopped delivering sound")
+                    reopens += 1
             deadline = time.monotonic() + TAIL_SECONDS
             while time.monotonic() < deadline:
                 time.sleep(POLL_SECONDS)
