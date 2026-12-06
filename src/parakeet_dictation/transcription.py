@@ -335,9 +335,7 @@ class ParakeetTranscriber:
     ) -> str:
         self.wait_until_ready()
         self._require_encoder()
-        with converted_media(file_path) as converted, wave.open(converted, "rb") as audio:
-            pcm_bytes = audio.readframes(audio.getnframes())
-        return self._transcribe_samples(_samples(pcm_bytes), progress_callback)
+        return self._transcribe_samples(_samples(read_media_pcm(file_path)), progress_callback)
 
     def _require_encoder(self) -> None:
         if not self.finish_drafts():
@@ -772,6 +770,12 @@ def converted_media(file_path: str | Path) -> Iterator[str]:
             # The transcript, or the error that brought us here, matters more
             # than a stray copy in the temporary folder: say where it is.
             logger.warning(f"Could not delete the converted copy of {file_path.name} at {temp_path}: {exc}")
+
+
+def read_media_pcm(file_path: str | Path) -> bytes:
+    """`file_path` converted by FFmpeg into the app's PCM format."""
+    with converted_media(file_path) as converted, wave.open(converted, "rb") as audio:
+        return audio.readframes(audio.getnframes())
 
 
 def resolve_ffmpeg() -> str:

@@ -23,6 +23,16 @@ import time
 from types import SimpleNamespace
 
 
+def loaded_images() -> list[str]:
+    """The path of every library loaded into this process, as dyld has them."""
+    import ctypes
+
+    dyld = ctypes.CDLL(None)
+    dyld._dyld_get_image_name.restype = ctypes.c_char_p
+    names = (dyld._dyld_get_image_name(index) for index in range(dyld._dyld_image_count()))
+    return [name.decode() for name in names if name]
+
+
 def check_windows() -> None:
     """Build every window the app has, hidden, against a stub of the app, and
     round-trip a recording through the archive and the Recordings window.
@@ -57,6 +67,7 @@ def check_windows() -> None:
             pause_shortcut=lambda: None, resume_shortcut=lambda: None,
             paste_permitted=lambda: False, choose_delivery=lambda delivery: None,
             request_paste_permission=lambda: None, finish_welcome=lambda: None,
+            online_key_saved=lambda: False, online_problem=lambda: "",
         )
         preferences = PreferencesController.alloc().initWithDelegate_(delegate)
         recordings = RecordingsController.alloc().initWithDelegate_store_(delegate, store)
@@ -101,7 +112,7 @@ def check(args: argparse.Namespace) -> dict:
     modules = [
         "parakeet_dictation.app", "parakeet_dictation.recorder", "parakeet_dictation.audio_worker",
         "parakeet_dictation.recordings_window", "mlx.core", "parakeet_mlx", "parakeet_mlx.alignment",
-        "parakeet_dictation.preferences", "parakeet_dictation.instance",
+        "parakeet_dictation.preferences", "parakeet_dictation.instance", "parakeet_dictation.online_transcription",
         "parakeet_dictation.updater", "parakeet_dictation.update_offer", "parakeet_dictation.update_window",
         "parakeet_dictation.update_prompt", "parakeet_dictation.replacements_editor",
         "parakeet_dictation.welcome", "parakeet_dictation.shortcut_picker",
@@ -138,6 +149,24 @@ def check(args: argparse.Namespace) -> dict:
     if mel.shape[-1] != 128:
         raise RuntimeError(f"Spectrogram front end produced shape {mel.shape}, expected 128 features")
 
+    # An online transcription uploads MP3, which only the bundled libsndfile
+    # can make: encode a second of noise at each bitrate. Nothing is sent.
+    import numpy
+    from parakeet_dictation.audio_format import SAMPLE_RATE
+    from parakeet_dictation.online_transcription import UPLOAD_KBPS, encoded
+
+    noise = numpy.random.default_rng(0).integers(-2000, 2000, SAMPLE_RATE, dtype="<i2").tobytes()
+    for kbps in UPLOAD_KBPS:
+        size = len(encoded(noise, kbps))
+        if not 0.5 < size / (kbps * 125) < 1.5:
+            raise RuntimeError(f"A second of MP3 at {kbps} kbps came out as {size} bytes")
+    # soundfile quietly takes Homebrew's libsndfile when its own is missing,
+    # and the build machine has one: the encoder must be the bundle's own, or
+    # the app would not start on a Mac without Homebrew.
+    encoders = [image for image in loaded_images() if "sndfile" in Path(image).name.lower()]
+    if not encoders or not all(Path(image).resolve().is_relative_to(args.bundle) for image in encoders):
+        raise RuntimeError(f"The MP3 encoder was not loaded from inside the bundle: {encoders}")
+
     check_windows()
 
     report = {
@@ -145,7 +174,8 @@ def check(args: argparse.Namespace) -> dict:
         "python": sys.version.split()[0],
         "imports": origins,
         "component_check_seconds": round(time.perf_counter() - started, 3),
-        "checks": ["isolated bundled imports", "TLS certificates", "spectrogram front end", "hidden passive panel",
+        "checks": ["isolated bundled imports", "TLS certificates", "spectrogram front end", "MP3 encoder",
+                   "hidden passive panel",
                    "hidden settings, transcript, recovery, and update windows",
                    "audio archive round trip and deletion"],
         "microphone_opened": False,
@@ -153,16 +183,14 @@ def check(args: argparse.Namespace) -> dict:
     }
     if args.audio:
         from parakeet_dictation.audio_format import seconds as audio_seconds
-        from parakeet_dictation.transcription import ParakeetTranscriber, converted_media
-        import wave
+        from parakeet_dictation.transcription import ParakeetTranscriber, read_media_pcm
 
         started = time.perf_counter()
         transcriber = ParakeetTranscriber()
         transcriber.wait_until_ready()
         load_seconds = time.perf_counter() - started
         # The conversion produces the app's own PCM format.
-        with converted_media(args.audio) as converted, wave.open(converted, "rb") as audio:
-            pcm = audio.readframes(audio.getnframes())
+        pcm = read_media_pcm(args.audio)
         results = []
         for _ in range(args.repeats):
             started = time.perf_counter()

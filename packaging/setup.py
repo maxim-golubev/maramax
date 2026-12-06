@@ -69,7 +69,7 @@ OPTIONS = {
         # installed copy refuses an update that asks for a newer macOS than it runs on.
         "LSMinimumSystemVersion": "15.0",
         "NSHighResolutionCapable": True,
-        "NSMicrophoneUsageDescription": "Maramax needs microphone access to transcribe your speech locally.",
+        "NSMicrophoneUsageDescription": "Maramax needs microphone access to transcribe your speech.",
     },
 }
 

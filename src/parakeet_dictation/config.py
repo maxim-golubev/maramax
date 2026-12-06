@@ -29,6 +29,14 @@ class AppConfig:
     auto_copy_to_clipboard: bool = True
     paste_to_active_app: bool = False
     live_preview: bool = True
+    # Scribe transcribes these while a NanoGPT API key is saved (online_transcription.py);
+    # without one, or when the service cannot be used, the models on this Mac do.
+    # Files by default: they are long, and an answer takes seconds whatever the
+    # length. A dictation is over sooner on this Mac than the service answers.
+    online_files: bool = True
+    online_dictations: bool = False
+    # Online only: each speaker's turn in a transcribed file starts "Speaker 1:".
+    label_speakers: bool = False
     high_accuracy: bool = False
     history_limit: int = 100
     recordings_limit: int = DEFAULT_RECORDINGS

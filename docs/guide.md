@@ -67,12 +67,34 @@ rewrites the text; the standard model's transcript only loses "um" and "uh" and
 has its clock times written with a colon ("8:45 p.m."). Standard editing shortcuts (Cmd+V, Cmd+C,
 Cmd+A, Cmd+Z, Cmd+W) work in Settings and the other windows.
 
-With **Use the high-accuracy model** (Settings → Advanced) and **Apply my word
+**Transcribe files online with ElevenLabs Scribe** (Settings → Advanced) is on
+from the start but does nothing until you save a NanoGPT API key under it
+(NanoGPT gives you one at nano-gpt.com, and charges your balance there: about a
+cent a minute, never less than ten seconds). From then on each file you drop on
+Maramax or choose with **Transcribe Files…** is sent to NanoGPT, which passes
+it to ElevenLabs' Scribe v3; the text comes back in 10 to 20 seconds for
+anything up to half an hour, and a longer recording is sent in parts of about
+half an hour each. While **Apply my word replacements** is on, the names and
+terms in your list go along as vocabulary. Without a key, without a
+connection, when the key is refused or the balance is used up, or when no
+answer comes in time, the Mac transcribes as before and the status says why
+("Transcribed on this Mac — …"); Settings shows the last such reason under the
+key. The key is kept in its own file, readable only by you, and **Remove Key**
+deletes it. **Label speakers in transcribed files** starts each speaker's turn
+with "Speaker 1:", "Speaker 2:"; it works only for files Scribe transcribes,
+and in a recording sent in parts the numbers start again with each part, which
+the transcript says. Dictations stay on the Mac, where a transcript takes under
+a second; **Transcribe dictations online too** sends them, recording retries
+included, to Scribe as well, and each then takes 5 to 10 seconds.
+
+With **Use the high-accuracy model on this Mac** (Settings → Advanced) and **Apply my word
 replacements** both on, the names and terms you entered as replacements are
 also given to that model as vocabulary before it listens
 (snippets, addresses, and lists are left out). On an M3 Pro it is several times
 slower than the standard model (for dictations over two minutes, a median of
-19.5 s against 2.3 s), so it stays off by default.
+19.5 s against 2.3 s), so it stays off by default. When a recording is sent
+online, the model on the Mac is the one that takes over when the service
+cannot.
 
 If the speech model cannot load, restore your connection and press your
 shortcut again: that retries the download. So do **Retry Speech Model**, which

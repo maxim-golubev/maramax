@@ -5,7 +5,7 @@ from __future__ import annotations
 import objc
 from AppKit import (
     NSApplication, NSBackingStoreBuffered, NSButton, NSColor, NSFont, NSFontWeightSemibold, NSImage,
-    NSLayoutConstraint, NSMakeRect, NSPanel, NSPopUpButton, NSTextField, NSToolbar, NSToolbarItem,
+    NSLayoutConstraint, NSMakeRect, NSPanel, NSPopUpButton, NSSecureTextField, NSTextField, NSToolbar, NSToolbarItem,
     NSWindowStyleMaskClosable, NSWindowStyleMaskTitled, NSWindowToolbarStylePreference,
 )
 from Foundation import NSObject
@@ -24,7 +24,10 @@ CHECKBOX_INDENT = 20
 
 SETTING_LABELS = {
     "live_preview": "Show a live preview in the Maramax window",
-    "high_accuracy": "Use the high-accuracy model",
+    "online_files": "Transcribe files online with ElevenLabs Scribe",
+    "label_speakers": "Label speakers in transcribed files",
+    "online_dictations": "Transcribe dictations online too",
+    "high_accuracy": "Use the high-accuracy model on this Mac",
     "prefer_builtin_mic": "Prefer the Mac’s own microphone in Automatic",
     "use_corrections": "Apply my word replacements",
     "check_for_updates": "Check for updates automatically",
@@ -32,8 +35,16 @@ SETTING_LABELS = {
 _HELP = {
     "live_preview": "Draft text while you speak, when the Maramax window is open (the bar’s arrow opens it). "
                     "The final transcript replaces it.",
-    "high_accuracy": "Qwen3-ASR 1.7B, which also reads your word replacements as vocabulary while they are on. "
-                     "Several times slower, uses about 6 GB of memory, and downloads 4.1 GB the first time.",
+    "online_files": "Files you drop on Maramax or choose with Transcribe Files go to Scribe v3 through NanoGPT, "
+                    "with your own API key, so NanoGPT and ElevenLabs receive them. Without a key, or when they "
+                    "cannot be reached, this Mac transcribes instead.",
+    "label_speakers": "Each speaker’s turn starts “Speaker 1:”, “Speaker 2:”. Only in files that Scribe "
+                      "transcribes.",
+    "online_dictations": "Sends what you dictate to NanoGPT and ElevenLabs as well. An answer takes 5 to 10 "
+                         "seconds, where this Mac takes under one.",
+    "high_accuracy": "Qwen3-ASR 1.7B, in place of the standard model on this Mac. It also reads your word "
+                     "replacements as vocabulary while they are on. Several times slower, uses about 6 GB of "
+                     "memory, and downloads 4.1 GB the first time.",
     "prefer_builtin_mic": "Records with the Mac, so AirPods keep their high-quality playback. Skipped while "
                           "the lid is closed, which switches the Mac’s microphone off.",
     "check_for_updates": "Once a day, Maramax asks GitHub whether there is a newer version. Nothing else is "
@@ -59,8 +70,10 @@ MICROPHONE_TAB = 1
 _KEEP_READY_CHOICES = (0, 30, 120, 300)
 _HISTORY_CHOICES = (50, 100, 250, 500, 1000)
 _RECORDINGS_CHOICES = (10, 20, 50, 100)
-_HISTORY_NOTE = (f"Nothing leaves this Mac. Recordings also stay under {MAX_ARCHIVE_BYTES // (1024 * 1024)} MB "
+_HISTORY_NOTE = (f"Both are kept on this Mac only. Recordings also stay under {MAX_ARCHIVE_BYTES // (1024 * 1024)} MB "
                  "in all. With a lower number, the oldest are deleted when the next one is saved.")
+_NO_KEY_NOTE = "No key saved, so this Mac transcribes. NanoGPT gives you a key at nano-gpt.com."
+_KEY_SAVED_NOTE = "A key is saved on this Mac. Paste another to replace it."
 _BAR_HELP = ("Drag the dictation bar anywhere on the screen: it opens where you leave it. Double-click it to put "
              "it back.")
 PAGE_TOP = 20
@@ -78,6 +91,17 @@ def duration_label(seconds: int) -> str:
 
 def count_label(count: int, noun: str) -> str:
     return f"{count:,} {noun}" if count == 1 else f"{count:,} {noun}s"
+
+
+def online_notice(*, key_saved: bool, key_problem: str | None, last_problem: str) -> tuple[Notice | None, str]:
+    """What the note under the API key field says, and its symbol when it calls for attention."""
+    if key_problem is not None:
+        return Notice.WARNING, key_problem
+    if last_problem:
+        return Notice.WARNING, f"The last recording was transcribed on this Mac: {last_problem}."
+    if key_saved:
+        return Notice.ALLOWED, _KEY_SAVED_NOTE
+    return None, _NO_KEY_NOTE
 
 
 class PreferencesController(NSObject):
@@ -133,7 +157,14 @@ class PreferencesController(NSObject):
         top = current.origin.y + current.size.height
         if abs(current.size.height - (height + chrome)) < 0.5:
             return  # Refreshed with nothing that changes the height.
-        frame = NSMakeRect(current.origin.x, top - height - chrome, current.size.width, height + chrome)
+        new_height = height + chrome
+        y = top - new_height
+        screen = self.panel.screen()
+        if screen:
+            visible = screen.visibleFrame()
+            # Keep the title bar pinned unless a taller tab would push the bottom behind the Dock.
+            y = max(visible.origin.y, min(y, visible.origin.y + visible.size.height - new_height))
+        frame = NSMakeRect(current.origin.x, y, current.size.width, new_height)
         self.panel.setFrame_display_animate_(frame, True, bool(self.panel.isVisible()))
 
     # -- Toolbar --
@@ -318,6 +349,29 @@ class PreferencesController(NSObject):
         ])
 
     @objc.python_method
+    def _online_option(self):
+        """The checkbox that sends files online with, under its help, where the API key goes and how it stands."""
+        self.online_key = NSSecureTextField.alloc().initWithFrame_(NSMakeRect(0, 0, 100, 22))
+        self.online_key.setPlaceholderString_("NanoGPT API key")
+        self.online_key.setTarget_(self)
+        self.online_key.setAction_("saveOnlineKey:")  # Return saves, as the button does.
+        self.online_key_save = self._button("Save Key", "saveOnlineKey:")
+        self.online_key_remove = self._button("Remove Key", "removeOnlineKey:")
+        # The row ends where the page's text does.
+        self.online_key.widthAnchor().constraintEqualToConstant_(
+            CONTENT_WIDTH - CHECKBOX_INDENT - aligned_width(self.online_key_save)
+            - aligned_width(self.online_key_remove) - 2 * ROW_GAP).setActive_(True)
+        key_row = stack([self.online_key, self.online_key_save, self.online_key_remove], horizontal=True,
+                        spacing=ROW_GAP)
+        self.online_note = self._help("", CONTENT_WIDTH - CHECKBOX_INDENT)
+        # What saving a key last ran into; said until a key is saved or removed.
+        self._key_problem = None
+        button = NSButton.checkboxWithTitle_target_action_(SETTING_LABELS["online_files"], self, "toggleSetting:")
+        self.options["online_files"] = button
+        return self._with_help(button, self._help(_HELP["online_files"], CONTENT_WIDTH - CHECKBOX_INDENT),
+                               key_row, self.online_note)
+
+    @objc.python_method
     def _advanced_page(self):
         self.model_status = self._help("", CONTENT_WIDTH - 80)
         self.model_retry = self._button("Retry", "retryModel:")
@@ -330,7 +384,8 @@ class PreferencesController(NSObject):
                             horizontal=True, spacing=ROW_GAP)
         self.clear_history = self._button("Clear History & Recordings…", "clearHistory:")
         return self._page([
-            [self._header("Speech model"), self._option("high_accuracy"),
+            [self._header("Speech model"), self._online_option(), self._option("label_speakers"),
+             self._option("online_dictations"), self._option("high_accuracy"),
              stack([self.model_status, self.model_retry], horizontal=True, spacing=ROW_GAP)],
             [self._header("Updates"), self._option("check_for_updates"),
              stack([self.update_check, self.update_status], horizontal=True, spacing=ROW_GAP)],
@@ -347,11 +402,44 @@ class PreferencesController(NSObject):
         return message
 
     @objc.python_method
+    def show_online_state(self):
+        """Whether a key is saved, and how the online service's last request went."""
+        saved = self.delegate.online_key_saved()
+        self.online_key_remove.setEnabled_(saved)
+        notice, text = online_notice(
+            key_saved=saved, key_problem=self._key_problem, last_problem=self.delegate.online_problem())
+        if notice is None:
+            self.online_note.setStringValue_(text)
+        else:
+            show_notice(self.online_note, notice, text)
+        self._fit_window_to_page()
+
+    def saveOnlineKey_(self, sender):
+        del sender
+        text = str(self.online_key.stringValue())
+        if not text.strip():
+            if self._key_problem is not None:
+                self._key_problem = None
+                self.refresh()
+            return  # Return in an empty field, or the button with nothing typed.
+        self._key_problem = self.delegate.save_online_key(text)
+        if self._key_problem is None:
+            self.online_key.setStringValue_("")  # Saved: it need not stay on screen, even as dots.
+        self.refresh()
+
+    def removeOnlineKey_(self, sender):
+        del sender
+        self.online_key.setStringValue_("")
+        self._key_problem = self.delegate.remove_online_key()
+        self.refresh()
+
+    @objc.python_method
     def refresh(self):
         config = self.delegate.config
         for name, button in self.options.items():
             button.setState_(int(getattr(config, name)))
         self._show_delivery()
+        self.show_online_state()
         self.model_status.setStringValue_(self._model_message())
         self.model_retry.setHidden_(not self.delegate.models_failed())
         if not self.shortcut_picker.is_recording():
@@ -427,6 +515,8 @@ class PreferencesController(NSObject):
     def windowWillClose_(self, notification):
         del notification
         self.shortcut_picker.stop_recording()  # Never leave the global shortcut paused.
+        self._key_problem = None
+        self.online_key.setStringValue_("")
 
     def selectTab_(self, sender):
         names = [name for name, _symbol in TABS]

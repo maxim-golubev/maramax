@@ -25,7 +25,8 @@
 
 Press **Option+Space** (or a shortcut you choose), speak, and press it again.
 NVIDIA's Parakeet model transcribes on the GPU through MLX, and the text is
-copied, or pasted into the app you were using. No audio or text leaves the Mac.
+copied, or pasted into the app you were using. No audio or text leaves the Mac
+unless you choose online transcription by saving an API key for it.
 
 - **Fast:** on an M3 Pro, a dictation under 30 seconds is transcribed in about
   0.25 s, and one over two minutes in about 2.3 s (medians over 20 real
@@ -33,6 +34,11 @@ copied, or pasted into the app you were using. No audio or text leaves the Mac.
 - **Private:** recognition, history, and recordings stay on the Mac. The only
   network requests it makes by itself are the one-time speech model download
   and a daily update check, which can be turned off.
+- **Online if you want it:** save your own NanoGPT API key in Settings and
+  ElevenLabs Scribe v3 transcribes the files you drop on Maramax, of any
+  length, with speaker labels if you like (and your dictations too, if you
+  choose). Those recordings are then sent to NanoGPT and ElevenLabs; whenever
+  they cannot be reached, the Mac transcribes.
 - **Built with:** Python 3.12, PyObjC/AppKit for the native interface, MLX for
   inference, PortAudio in a separate helper process, Carbon hotkeys through
   ctypes, py2app.
@@ -65,7 +71,7 @@ The speech model was the easy part. Most of the work went into four problems:
   trimming, beam search, and collapsing repeated words were kept out: each made
   real transcripts worse.
 
-About 700 tests run without a microphone, a screen, or model weights: a fake
+About 770 tests run without a microphone, a screen, or model weights: a fake
 audio device drives the real helper process, and the native windows are built
 and measured off-screen.
 
@@ -89,7 +95,8 @@ Requires an Apple Silicon Mac with macOS 15 or later.
 
 Also in the app: a replacement list for names and jargon it mishears, an
 optional high-accuracy model (Qwen3-ASR 1.7B) that takes that list as
-vocabulary, and batch transcription of audio and video files.
+vocabulary, optional online transcription of files with ElevenLabs Scribe v3, and batch
+transcription of audio and video files.
 
 ## Build from source
 
@@ -110,5 +117,6 @@ Maramax began as a fork of
 built on [whisper-dictation](https://github.com/ashwin-pc/whisper-dictation); it
 has since been rewritten. Recognition uses NVIDIA's Parakeet TDT 0.6B v2 through
 [parakeet-mlx](https://github.com/senstella/parakeet-mlx), and optionally
-Qwen3-ASR through [qwen3-asr-mlx](https://github.com/gabrimatic/qwen3-asr-mlx).
+Qwen3-ASR through [qwen3-asr-mlx](https://github.com/gabrimatic/qwen3-asr-mlx)
+or ElevenLabs Scribe through [NanoGPT](https://nano-gpt.com).
 MIT licensed.

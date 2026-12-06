@@ -347,7 +347,10 @@ def rendered_notes(blocks: list[Block]):
         elif isinstance(block, NumberedItem):
             _append(text, f"\t{block.number}\t", base)
         for part in block.parts:
-            url = NSURL.URLWithString_(part.url) if isinstance(part, Link) and _ours(part.url) else None
+            # Strictly: since macOS 14 the plain parser repairs an address it cannot
+            # read by percent-encoding it, into one nobody wrote.
+            url = (NSURL.URLWithString_encodingInvalidCharacters_(part.url, False)
+                   if isinstance(part, Link) and _ours(part.url) else None)
             if url is not None:
                 _append(text, part.text, base | {NSLinkAttributeName: url})
             elif isinstance(part, Link):

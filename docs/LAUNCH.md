@@ -64,7 +64,8 @@ for updates automatically**.
 - **Settings…** has where the transcript goes (paste, copy, or keep), live
   preview, the microphone, word replacements (a phrase it keeps mishearing and
   the spelling you want; the original wording stays in history and
-  recordings), the optional high-accuracy model, and updates.
+  recordings), online transcription of files with your own NanoGPT API key,
+  the optional high-accuracy model, and updates.
 - **Recordings…** plays, exports, or transcribes again any saved capture,
   including ones that returned no transcript.
 
@@ -104,7 +105,8 @@ nothing is pasted and the transcript stays in history.
 Everything lives in `~/Library/Application Support/Maramax/`: settings,
 transcripts (the last 100 by default), recordings (ordinary WAV files with
 JSON details; the last 20 by default, under 512 MB in all, always keeping the
-newest; both numbers are chosen in **Settings → Advanced**), and logs (2 MB, two
+newest; both numbers are chosen in **Settings → Advanced**), a NanoGPT API key
+if you saved one (a file only you can read), and logs (2 MB, two
 backups; transcript text is not logged). **Settings → Advanced → Clear History
 & Recordings…** deletes transcripts and audio. Speech models stay in the Hugging
 Face cache. Importing media files needs FFmpeg (`brew install ffmpeg`);

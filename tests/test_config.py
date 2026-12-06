@@ -9,6 +9,9 @@ def test_defaults_when_file_missing(tmp_path):
     assert config.paste_to_active_app is False
     assert config.live_preview is True
     assert config.high_accuracy is False
+    assert config.online_files is True              # In use once the user saves an API key; nothing is sent before.
+    assert config.online_dictations is False        # A dictation is over sooner on this Mac than the service answers.
+    assert config.label_speakers is False
     assert config.history_limit == 100
 
 

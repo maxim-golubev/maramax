@@ -136,7 +136,16 @@ def receive(pasteboard, support_dir: Path, on_files: Callable[[list[str]], None]
             settle()
 
     for receiver in list(promises):
-        receiver.receivePromisedFilesAtDestination_options_operationQueue_reader_(
-            NSURL.fileURLWithPath_isDirectory_(folder, True), {}, NSOperationQueue.mainQueue(), reader)
-    call_later(PROMISE_SECONDS, settle)
+        try:
+            receiver.receivePromisedFilesAtDestination_options_operationQueue_reader_(
+                NSURL.fileURLWithPath_isDirectory_(folder, True), {}, NSOperationQueue.mainQueue(), reader)
+        except objc.error as exc:
+            # AppKit raises rather than calling the reader when it will not
+            # ask for the files at all (macOS 27 does outside a drag operation).
+            logger.error(f"macOS refused to ask for the files promised to {folder}: {exc}")
+            problems.extend(["macOS did not hand it over"] * len(receiver.fileTypes()))
+    if len(arrived) + len(problems) >= awaited:
+        settle()  # Every promise was refused: there is nothing to wait for.
+    else:
+        call_later(PROMISE_SECONDS, settle)
     return True

@@ -1013,3 +1013,120 @@ second rather than longer.
 
 A drop recovered in a real AirPods dictation: the race could not be
 triggered on demand.
+
+## 1.2.0 online transcription, speaker labels, and macOS 27 — December 4, 2026
+
+Not built or installed yet: everything below was measured from source on
+macOS 27.2.1, with no microphone opened, no window shown, and nothing played.
+
+### ElevenLabs Scribe through NanoGPT
+
+NanoGPT's catalogue (`GET /api/v1/models?output_modalities=transcription`)
+lists `elevenlabs/scribe-v3`, the model ElevenLabs calls its most accurate for
+recorded audio, answering in the same request at $0.01 a minute ($0.012 with
+key terms, ten seconds at least). Its older Scribe ids hand back a job to
+poll. Its documentation does not describe the Scribe v3 parameters, so they
+were found by asking: a parameter it does not know is refused with HTTP 400,
+`keyterms` is one JSON array (a repeated field is refused), `diarize=true`
+makes `text` paragraphs that start "Speaker 1:", a request body over 4 MiB is
+refused with 413, and a wrong key with 401.
+
+Measured with public speech samples (LibriSpeech, two speeches, a radio
+address; 3 s to 3 minutes, and the 45 s mix repeated for the long ones)
+through the app's own `OnlineTranscriber`:
+
+| Audio | Answer after |
+|---|---|
+| 3 s | 5.1 s, 6.4 s, 9.2 s |
+| 8 s | 4.7–7.9 s over ten requests, once 11.1 s |
+| 45 s | 7.4 s, 7.6 s, 13.7 s |
+| 122 s | 12.3 s |
+| 179 s | 9.6 s, 10.4 s |
+| 30 min (3.6 MB at 16 kbps, encoded in 1.9 s) | 19.9 s |
+| 34 min, in two parts of 16.8 and 17.2 min | 39.9 s |
+
+The delay does not depend on the upload: WAV (259 KB), MP3 (41 KB), and Opus
+(28 KB) of the same 8 s took the same time, on NanoGPT's native endpoint too,
+and a reused connection saved nothing beyond the 0.35–0.5 s handshake. So
+Scribe through NanoGPT is several seconds slower than Parakeet on this Mac
+(0.25 s for a dictation under 30 s), not faster; what the app controls is the
+handshake, opened while the user speaks, and the encoding. MP3 from libsndfile
+costs about 1 ms per second of audio (Opus 20 ms: 4 s for three minutes). The
+transcripts of the 45 s mix were identical at 64 and at 16 kbps. Six seconds of
+noise with three key terms, and six of near silence, both came back empty: no
+key term was repeated over no speech. With speaker labels the four-voice mix
+came back as five speakers (a shout from a crowd is one). Over 30 minutes of
+that mix the four voices kept their numbers from the first minute to the last,
+with 4,048 words back.
+
+So the wait barely grows with length: it costs a dictation several seconds and
+an hour's recording nothing. That decided the defaults: with a key saved,
+files go to Scribe (`online_files`, on) and dictations stay with Parakeet
+(`online_dictations`, off). A request holds 32.5 minutes at most, so a longer
+recording is cut into the fewest parts that fit, each cut moved to the
+quietest quarter second within 15 s either side of an even split (a 30 s search
+span). The 34-minute recording was cut between two sentences, 11 s before the
+middle, and its transcript carries "[Part 2 of 2: speaker numbers start again]"
+there.
+
+Other models on the same 8 s through NanoGPT, for scale: Voxtral Mini 1.2 s,
+Whisper Large v3 1.7 s, MAI-Transcribe 1.9 s, GPT-4o Mini Transcribe 3.5 s.
+
+The API key was copied from its file into `nanogpt-api-key` by a script that
+printed only its length; it was never displayed.
+
+### What an independent review found
+
+A reviewer that had not written the change read all of it and confirmed each
+finding with a probe against a server on this machine. Nothing could lose a
+recording or hang; what it found was about what is sent, and when:
+
+- Esc while the upload was being encoded or the connection opened did not
+  stop the request: it was sent, and charged, after "Cancelled". Giving up now
+  sets an event the exchange checks once connected, before it sends.
+- A request that failed on the connection opened ahead was sent again on a
+  new one, although the service may already have had it. A request is now
+  sent once: the connection is asked first, without waiting, whether the far
+  end still holds it open (against the real server an idle TLS 1.3 connection
+  read as open after 0, 0.5, 3.5, and 13.5 s, and as closed once closed).
+- An exception other than "the service is unavailable" (the encoder, a file
+  that will not be read) failed the transcription with Parakeet loaded and
+  never asked. The Mac's models now take over, and the log has the traceback.
+- A recording of 32:00 to 32:30 was cut in two although it fits one request.
+- Settings forgot a refused key after the next dictation; it now shows the
+  service's last trouble until a request goes through or the key changes.
+- A temporary file left behind could decide the key file's permissions; an
+  answer in an unknown shape was logged with its content; a connection that
+  timed out was called a late answer; a stalled service held a 32.5-minute
+  file for 6 min 45 s (now 3 min 30 s).
+- The bundle check now proves the MP3 encoder was loaded from inside the
+  bundle: `soundfile` quietly takes Homebrew's when its own is missing.
+
+After the fixes a 3 s sample on a connection opened three seconds earlier
+came back in 5.1 s, and a request cancelled beforehand sent nothing.
+
+### Three tests that failed on macOS 27
+
+- The menu measures 301 pt with its widest titles (300 on macOS 15):
+  `status_line.WIDTH` is 304.
+- `NSURL.URLWithString_` now repairs an address it cannot read by
+  percent-encoding it, so a release-notes link to `…/a|b` became a link; the
+  notes parse strictly (`URLWithString_encodingInvalidCharacters_`) again.
+- `NSFilePromiseReceiver` raises when asked for its files outside a drag
+  operation instead of never answering. `media_drop.receive()` reports that
+  as a failure at once, and its test plays each outcome with stand-ins, so it
+  no longer depends on what macOS does with a promise made in a test.
+
+### Still to verify on real hardware
+
+- A file dropped on the menu bar icon and transcribed online, on screen: the
+  status through the wait, Esc during it, and "Transcribed on this Mac — …"
+  with the network off. The same for a dictation with **Transcribe dictations
+  online too** on: the bar through the 5–10 s wait, and the paste.
+- A real recording of a meeting over 32.5 minutes: where the cut falls, and
+  how the transcript reads across it.
+- The Settings key field in the real window (typed as dots, Return saves).
+- A recording dragged out of Voice Memos on macOS 27.
+- A dropped AirPods voice link recovered in a real dictation, open since
+  1.1.3: of 585 dictations logged from October 24 to December 4, 177 on
+  AirPods, none had its input reopened.

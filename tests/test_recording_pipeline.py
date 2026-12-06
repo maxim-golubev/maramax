@@ -38,7 +38,7 @@ def pipeline(tmp_path, monkeypatch, pcm, result=""):
     controller._capture_warning = ""
     controller._cancel_event = threading.Event()
     controller._shutting_down = False
-    controller._final_transcribe_pcm = lambda _pcm: result
+    controller._final_transcribe_pcm = lambda _pcm: module.FinalTranscript(result)
     controller.transcriber = SimpleNamespace(finish_drafts=lambda: drafts_stopped.append(True) or True)
     controller.drafts_stopped = drafts_stopped
     controller._set_current_text_on_main = lambda *_args: None
@@ -116,7 +116,7 @@ def test_completed_result_survives_late_cancel(tmp_path, monkeypatch):
 
     def finish(_pcm):
         controller._cancel_event.set()
-        return "Completed words"
+        return module.FinalTranscript("Completed words")
 
     controller._final_transcribe_pcm = finish
     controller._transcribe_recording_worker(1)
@@ -281,6 +281,31 @@ def test_interrupted_microphone_is_reported_with_the_result(tmp_path, monkeypatc
     assert statuses[-1] == module.INCOMPLETE_STATUS  # Last, so the bar keeps it up long enough to read.
 
 
+def test_a_dictation_the_mac_transcribed_in_the_services_place_says_so_and_records_why(tmp_path, monkeypatch):
+    controller, statuses, published, _ = pipeline(tmp_path, monkeypatch, b"\x01\x02" * 16000)
+
+    controller._final_transcribe_pcm = lambda _pcm: module.FinalTranscript("Words", "NanoGPT did not accept the API key")
+    controller._transcribe_recording_worker(1)
+    assert published == ["Words"]
+    assert statuses[-1] == "Transcribed on this Mac — NanoGPT did not accept the API key"   # After "Copied".
+    record = controller.recordings.list_recordings()[0]
+    assert record.status == "done" and record.message == statuses[-1]
+    assert record.diagnostics["online_problem"] == "NanoGPT did not accept the API key"
+    # An interrupted microphone matters more than which engine listened.
+    controller.recorder._open_spill()
+    controller.recorder._spill.write(b"\x01\x02" * 16000)
+    controller.recorder.last_error = RuntimeError("Microphone connection ended unexpectedly")
+    controller._transcribe_recording_worker(1)
+    assert statuses[-1] == module.INCOMPLETE_STATUS
+
+
+def test_silence_is_never_sent_so_an_earlier_problem_is_not_recorded_against_it(tmp_path, monkeypatch):
+    controller, _, _, _ = pipeline(tmp_path, monkeypatch, bytes(32000))
+    controller._capture_at_stop = stopped_after(8, bytes(32000))
+    controller._transcribe_recording_worker(1)
+    assert "online_problem" not in controller.recordings.list_recordings()[0].diagnostics
+
+
 def test_crash_during_recognition_leaves_one_copy_not_two(tmp_path, monkeypatch):
     pcm = b"\x01\x02" * 16000
     controller, _, _, _ = pipeline(tmp_path, monkeypatch, pcm)
@@ -289,7 +314,7 @@ def test_crash_during_recognition_leaves_one_copy_not_two(tmp_path, monkeypatch)
     def recognizing(_pcm):
         # What is on disk at the moment the process could die.
         seen.append((spill_files(tmp_path), [r.status for r in controller.recordings.list_recordings()]))
-        return "Words"
+        return module.FinalTranscript("Words")
 
     controller._final_transcribe_pcm = recognizing
     controller._transcribe_recording_worker(1)

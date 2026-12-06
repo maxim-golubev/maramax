@@ -21,6 +21,7 @@ def controller(monkeypatch):
                                       start_drafts=lambda **_kw: calls.append("drafts") or True,
                                       finish_drafts=lambda: True)
     app.qwen = SimpleNamespace(failed=False, unload=lambda: calls.append("qwen unloaded"))
+    app.online = SimpleNamespace(has_key=lambda: False, close=lambda: None)
     app.retry_model_item = SimpleNamespace(hidden=True)
     app.reset_bar_item = SimpleNamespace(hidden=True)
     app.recorder = SimpleNamespace(start=lambda cancel: True, last_error=None, frames=[],
@@ -401,13 +402,17 @@ def test_recover_transcribes_an_unsaved_recording_into_the_archive(monkeypatch, 
     app.transcribe_recording = chosen.append
     app.recover_last_recording()
     assert chosen == recovery.unsaved_recordings(tmp_path)
-    app._final_transcribe_pcm = lambda _pcm: "Words"
+    app._final_transcribe_pcm = lambda _pcm: module.FinalTranscript("Words")
     app._publish_transcript = lambda text, *_args: text
     app._recover_worker(0, chosen[0])
     records = app.recordings.list_recordings()
     assert [(record.status, record.text) for record in records] == [("done", "Words")]
     assert app.recordings.load_pcm(records[0].id) == pcm
     assert recovery.unsaved_recordings(tmp_path) == []
+    # A fallback during recovery/retry records why the Mac transcribed it.
+    app._final_transcribe_pcm = lambda _pcm: module.FinalTranscript("Words", "NanoGPT could not be reached")
+    app._recover_worker(0, records[0].id)
+    assert app.recordings.list_recordings()[0].message == "Transcribed on this Mac — NanoGPT could not be reached"
 
 
 def test_a_media_failure_after_esc_is_reported_and_logged(monkeypatch):
@@ -467,6 +472,16 @@ def test_queue_summary_covers_every_outcome_and_says_why_files_failed():
     assert summary(cancelled=False, exported=None, export_error=None,
                    failures=[ffmpeg, "No speech detected"]) == "Nothing transcribed — 2 files failed (see the Queue tab)"
     assert summary(cancelled=False, exported=None, export_error=None, failures=[]) == "No files were transcribed"
+    # Files the Mac transcribed because the online service could not are counted, with the reason when it is one.
+    told = module.with_local_fallbacks
+    offline = "NanoGPT could not be reached"
+    assert told("Copied 2 transcripts to clipboard", []) == "Copied 2 transcripts to clipboard"
+    assert told("Copied 2 transcripts to clipboard", [offline]) == (
+        "Copied 2 transcripts to clipboard. 1 file was transcribed on this Mac (NanoGPT could not be reached)")
+    assert told("Saved 3 transcripts", [offline, offline]).endswith(
+        "2 files were transcribed on this Mac (NanoGPT could not be reached)")
+    assert told("Saved 3 transcripts", [offline, "NanoGPT did not answer in time"]).endswith(
+        "2 files were transcribed on this Mac (for more than one reason)")
 
 
 def test_empty_capture_outcomes():
@@ -498,7 +513,7 @@ def test_recovery_marks_a_recording_it_tried_so_the_next_press_moves_on(monkeypa
     newer = store.save(b"\x02\x00" * 16000)
     app.recordings = store
     app._support_dir = tmp_path
-    app._final_transcribe_pcm = lambda _pcm: ""
+    app._final_transcribe_pcm = lambda _pcm: module.FinalTranscript("")
     app._recover_worker(0, newer.id)
     assert {record.id: record.status for record in store.list_recordings()} == {older.id: "saved", newer.id: "failed"}
     chosen = []
@@ -604,7 +619,8 @@ def test_cancelling_while_the_microphone_connects_closes_the_window(monkeypatch)
 def test_settings_and_recordings_are_told_when_the_app_becomes_busy_or_idle(monkeypatch):
     app, calls = controller(monkeypatch)
     app._preferences_window = SimpleNamespace(show_busy_state=lambda: calls.append(("settings", app.is_busy)),
-                                              shows_microphones=lambda: False)
+                                              shows_microphones=lambda: False,
+                                              show_online_state=lambda: calls.append("online state shown"))
     app._recordings_window = SimpleNamespace(show_busy_state=lambda: calls.append(("recordings", app.is_busy)),
                                              stop_playback=lambda: None, refresh=lambda: None)
     app.start_recording()
@@ -613,6 +629,7 @@ def test_settings_and_recordings_are_told_when_the_app_becomes_busy_or_idle(monk
     app._complete_operation_on_main(app._session)
     told = [call for call in calls if isinstance(call, tuple) and call[0] in ("settings", "recordings")]
     assert told == [("settings", True), ("recordings", True), ("settings", False), ("recordings", False)]
+    assert calls.count("online state shown") == 1     # Once the operation is over: how its online request went.
 
 
 def test_files_added_during_a_recording_wait_in_the_queue(monkeypatch):
@@ -761,6 +778,79 @@ def test_retry_also_reloads_a_high_accuracy_model_whose_download_failed(monkeypa
     assert "qwen load" in calls
     app.config.high_accuracy = False                                 # Not wanted: nothing to retry.
     assert not app.models_failed()
+
+
+def test_the_connection_to_the_service_is_opened_as_the_dictation_starts_only_when_it_will_be_used(monkeypatch):
+    app, calls = controller(monkeypatch)
+    prepared = threading.Event()
+    app.online = SimpleNamespace(has_key=lambda: True, prepare=prepared.set)
+    app.config.online_dictations = True
+    assert app.start_recording()
+    assert prepared.wait(timeout=2)                       # On a thread of its own: the microphone is not kept waiting.
+    app._phase = Phase.IDLE
+    prepared.clear()
+    app.config.online_dictations = False                  # As installed: only files go online.
+    assert app.start_recording()
+    app._start_thread.join(timeout=2)
+    assert not prepared.wait(timeout=0.1)
+
+
+def test_a_queue_run_says_which_files_the_mac_transcribed_in_the_services_place(monkeypatch):
+    app, calls = controller(monkeypatch)
+    app.queue = TranscriptionQueue()
+    app.queue.add_many(["/media/short.m4a", "/media/meeting.m4a", "/media/note.m4a"])
+    app.history_store = SimpleNamespace(render=lambda: None, add_entry=lambda *_args: None)
+    monkeypatch.setattr(module, "export_results", lambda items, destination: f"Copied {len(items)} transcripts to clipboard")
+    app._flash_copy_feedback_on_main = lambda: None
+
+    def transcribed(path, _progress, _cancel):
+        return module.FinalTranscript("Words", "NanoGPT did not answer in time" if "meeting" in path else "")
+
+    app._final_transcribe_file = transcribed
+    app._transcribe_queue_worker(module.OutputMode.CLIPBOARD, 0)
+    assert calls[-1] == ("Copied 3 transcripts to clipboard. 1 file was transcribed on this Mac "
+                         "(NanoGPT did not answer in time)")
+
+
+def test_an_api_key_typed_into_settings_is_kept_only_if_it_can_be_one(monkeypatch, tmp_path):
+    from parakeet_dictation.online_transcription import KEY_FILE, OnlineTranscriber, OnlineUnavailable
+
+    app, calls = controller(monkeypatch)
+    app.online = OnlineTranscriber(tmp_path / KEY_FILE, "9.9.9")
+    app._show_settings_changed = lambda: calls.append("settings shown")
+    assert not app.online_key_saved()
+    assert app.save_online_key("two words") == "That is not an API key. Paste it as NanoGPT shows it, without spaces."
+    assert not app.online_key_saved() and "settings shown" not in calls
+    assert app.save_online_key("  sk-nano-abc  ") is None
+    assert (tmp_path / KEY_FILE).read_text() == "sk-nano-abc\n" and app.online_key_saved()
+    assert app.online_problem() == "" and calls[-1] == "settings shown"
+
+    # What the service last ran into is Settings' to show while the service is in use...
+    def refused(_timeout):
+        raise ConnectionRefusedError(61, "Connection refused")
+
+    app.online = OnlineTranscriber(tmp_path / KEY_FILE, "9.9.9", open_connection=refused)
+    with pytest.raises(OnlineUnavailable):
+        app.online.transcribe_pcm(b"\x01\x02" * 8000, [], False, threading.Event())
+    assert app.online_problem() == "NanoGPT could not be reached"
+    # ...and a dictation the Mac transcribes by choice meanwhile changes nothing about it.
+    assert app._try_online(None) == ("", "")
+    assert app.online_problem() == "NanoGPT could not be reached"
+    app.config.online_files = False
+    assert app.online_problem() == ""
+    app.config.online_dictations = True                                  # Either kind going online is in use.
+    assert app.online_problem() == "NanoGPT could not be reached"
+    assert app.save_online_key("sk-nano-def") is None                    # Not this key's trouble.
+    assert app.online_problem() == ""
+    assert app.remove_online_key() is None
+    assert not app.online_key_saved() and app.online_problem() == ""
+    # A disk that will not take or delete the key says so.
+    blocking = tmp_path / "not-a-directory"
+    blocking.write_text("file")
+    app.online = OnlineTranscriber(blocking / KEY_FILE, "9.9.9")
+    assert app.save_online_key("sk-nano-abc") == "The key could not be saved on this Mac."
+    app.online.remove_key = lambda: (_ for _ in ()).throw(PermissionError("denied"))
+    assert app.remove_online_key() == "The key could not be removed from this Mac."
 
 
 def test_stopping_while_the_microphone_still_connects_is_not_blamed_on_the_microphone():

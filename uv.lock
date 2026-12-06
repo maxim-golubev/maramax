@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.12.*"
 resolution-markers = [
     "sys_platform == 'darwin'",
@@ -483,7 +483,7 @@ wheels = [
 
 [[package]]
 name = "parakeet-dictation"
-version = "1.1.3"
+version = "1.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "certifi" },
@@ -496,6 +496,7 @@ dependencies = [
     { name = "pyperclip" },
     { name = "qwen3-asr-mlx" },
     { name = "rumps" },
+    { name = "soundfile" },
     { name = "truststore" },
 ]
 
@@ -525,6 +526,7 @@ requires-dist = [
     { name = "qwen3-asr-mlx", specifier = ">=0.2.0,<0.3" },
     { name = "ruff", marker = "extra == 'dev'" },
     { name = "rumps", specifier = "~=0.4.0" },
+    { name = "soundfile", specifier = ">=0.13,<0.14" },
     { name = "truststore", specifier = ">=0.10,<1" },
 ]
 provides-extras = ["dev"]

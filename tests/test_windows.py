@@ -645,19 +645,65 @@ assert media_drop.offered_count(dragged("com.apple.m4a-audio", "com.apple.quickt
 assert media_drop.offered_count(dragged("com.adobe.pdf")) == 0
 assert not media_drop.receive(dragged("com.adobe.pdf"), Path(sys.argv[1]), calls.append, calls.append) and calls == []
 
-# Outside a real drag the promise is never kept: the wait ends, the reason is said once, nothing is left behind.
+# What macOS does with a promise is its own business (it differs by version), so stand-ins play each outcome.
+import objc
+class Promise:
+    """A file promise as the pasteboard hands it over; `outcome` is what asking for the file does."""
+    def __init__(self, outcome):
+        self.outcome = outcome
+    def fileTypes(self):
+        return ["com.apple.m4a-audio"]
+    def receivePromisedFilesAtDestination_options_operationQueue_reader_(self, folder, options, queue, reader):
+        self.outcome(Path(folder.path()), reader)
+class Dragged:
+    def __init__(self, *promises):
+        self.promises = list(promises)
+    def readObjectsForClasses_options_(self, classes, options):
+        return self.promises if classes == [media_drop.NSFilePromiseReceiver] else []
 timers = []
 media_drop.call_later = lambda delay, function, *args: timers.append((delay, function))
 support = Path(sys.argv[1])
-assert media_drop.receive(dragged("com.apple.m4a-audio"), support, lambda paths: calls.append(("files", paths)),
-                          lambda reason: calls.append(("failed", reason)))
+def drop(*outcomes):
+    del calls[:], timers[:]
+    return media_drop.receive(Dragged(*map(Promise, outcomes)), support, lambda paths: calls.append(("files", paths)),
+                              lambda reason: calls.append(("failed", reason)))
+def folders():
+    return list(media_drop.received_folder(support).iterdir())
+# The app it came from never writes it: the wait ends, the reason is said once, nothing is left behind.
+assert drop(lambda folder, reader: None)
 (delay, give_up), = timers
 assert delay == media_drop.PROMISE_SECONDS and calls == []
-assert len(list(media_drop.received_folder(support).iterdir())) == 1          # A folder for this drop.
+assert len(folders()) == 1                                                     # A folder for this drop.
 give_up()
 give_up()
 assert calls == [("failed", "the app it came from did not hand it over")], calls
-assert list(media_drop.received_folder(support).iterdir()) == []
+assert folders() == []
+# macOS refuses to ask for it (27 does, outside a drag): said at once, with nothing to wait for.
+def refused(folder, reader):
+    raise objc.error("NSInternalInconsistencyException - only during a drag operation")
+assert drop(refused)
+assert calls == [("failed", "macOS did not hand it over")] and timers == [] and folders() == []
+# It is written, later, as the app it came from gets to it: its path is handed on, and a late give-up changes nothing.
+from Foundation import NSURL
+later = []
+def written(folder, reader):
+    def write():
+        (folder / "Memo.m4a").write_bytes(b"audio")
+        reader(NSURL.fileURLWithPath_(str(folder / "Memo.m4a")), None)
+    later.append(write)
+assert drop(written)
+(_, give_up), = timers
+assert calls == []
+later.pop()()
+give_up()
+(kind, paths), = calls
+assert kind == "files" and [Path(path).name for path in paths] == ["Memo.m4a"] and Path(paths[0]).read_bytes() == b"audio"
+# One of two is refused: the one that arrives is handed on, and the other is said to have failed.
+assert drop(written, refused)
+later.pop()()
+assert [kind for kind, _ in calls] == ["files", "failed"] and calls[1][1] == "macOS did not hand it over"
+media_drop.discard_received(support)
+media_drop.received_folder(support).mkdir()
 kept = media_drop.received_folder(support) / "drop" / "Memo.m4a"
 kept.parent.mkdir()
 kept.write_bytes(b"audio")

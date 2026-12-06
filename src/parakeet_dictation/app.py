@@ -6,13 +6,15 @@ import enum
 import threading
 import time
 import wave
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import rumps
 from AppKit import NSApplication, NSMenu, NSMenuItem
 from PyObjCTools import AppHelper
 
-from . import __version__, media_drop, recovery
+from . import __version__, media_drop, online_transcription, recovery
 from .audio_format import seconds as pcm_seconds
 from .audio_format import whole_samples
 from .autopaste import (PasteError, PasteTarget, accessibility_trusted, request_accessibility, send_paste_keystroke,
@@ -20,7 +22,7 @@ from .autopaste import (PasteError, PasteTarget, accessibility_trusted, request_
 from .capture import CaptureHealth, CaptureSnapshot
 from .clipboard import ClipboardError, contains_text, copy_text
 from .config import AppConfig, Delivery
-from .corrections import apply_replacements, vocabulary_hint
+from .corrections import apply_replacements, vocabulary_hint, vocabulary_terms
 from .export import Destination, ExportError, OutputMode, export_results
 from .file_queue import QueueStatus, TranscriptionQueue
 from .history import HistoryStore, Source, adopt_legacy_history
@@ -41,7 +43,7 @@ from .recordings import RecordingStatus, RecordingStore, recovery_candidate
 from .recordings_window import RecordingsController
 from .status_line import StatusLine
 from .transcription import (ENGINE_STALLED, QWEN_WAITING, Echo, ParakeetTranscriber, QwenTranscriber,
-                            TranscriptionCancelled, TranscriptionError, context_echo)
+                            TranscriptionCancelled, TranscriptionError, context_echo, read_media_pcm)
 from .update_offer import CHECK_TITLE, UpdateOffer
 from .welcome import WelcomeController
 
@@ -76,9 +78,19 @@ SWITCHED_APPS_STATUS = "Copied, not pasted — you switched apps"
 # Settings, the welcome, or Recordings was in front when the dictation ended: no other app was there to paste into.
 MARAMAX_IN_FRONT_STATUS = "Copied, not pasted — a Maramax window was in front"
 INCOMPLETE_STATUS = "Microphone stopped — the transcript may be incomplete"
+LOCAL_FALLBACK_STATUS = "Transcribing on this Mac…"
+# Follows "Transcribed on this Mac — ", as the online module's own reasons do.
+ONLINE_FAILED = "online transcription ran into an error"
 CANCELLING_STATUS = "Cancelling…"
 RESET_BAR_TITLE = "Reset Bar Position"
 ADOPTING_STATUS = "Moving recovered audio into Recordings — try again in a moment"
+
+
+@dataclass(frozen=True)
+class FinalTranscript:
+    """What recognition produced, and why the Mac's models ran when the online service was asked."""
+    text: str
+    online_problem: str = ""
 
 
 class Phase(enum.Enum):
@@ -107,6 +119,21 @@ _RETENTION = {
 def retention_text(place: AudioPlace) -> str:
     """Where a dictation's audio is, said the same way after every outcome."""
     return _RETENTION[place]
+
+
+def local_fallback_text(problem: str) -> str:
+    """What to say after a transcript the Mac's models made because the online service could not."""
+    return f"Transcribed on this Mac — {problem}"
+
+
+def with_local_fallbacks(summary: str, problems: list[str]) -> str:
+    """A queue run's summary, adding how many of its files the Mac's models
+    transcribed because the online service could not, and why."""
+    if not problems:
+        return summary
+    files = "1 file was" if len(problems) == 1 else f"{len(problems)} files were"
+    reason = problems[0] if len(set(problems)) == 1 else "for more than one reason"
+    return f"{summary}. {files} transcribed on this Mac ({reason})"
 
 
 def failure_text(error: str, place: AudioPlace) -> str:
@@ -176,6 +203,8 @@ class DictationApp(rumps.App):
             on_load_failed=self._on_qwen_load_failed,
             on_loaded=lambda: AppHelper.callAfter(self._show_model_state),
         )
+        self.online = online_transcription.OnlineTranscriber(
+            self._support_dir / online_transcription.KEY_FILE, __version__)
         self.recorder = IsolatedAudioRecorder(self._support_dir)
         self._configure_recorder()
         self.recordings = RecordingStore(self._support_dir / "recordings", limit=self.config.recordings_limit)
@@ -581,6 +610,9 @@ class DictationApp(rumps.App):
         self._start_thread = threading.Thread(
             target=self._start_recording_worker, args=(session, self._start_cancel), daemon=True)
         self._start_thread.start()
+        if self._dictations_online():
+            # The handshake happens while the user speaks, not after.
+            threading.Thread(target=self.online.prepare, daemon=True).start()
         self._set_phase(Phase.CONNECTING)  # Settings and Recordings disable what a recording forbids.
         if self._recordings_window is not None:
             self._recordings_window.stop_playback()
@@ -716,10 +748,14 @@ class DictationApp(rumps.App):
 
     # -- Recognition --
     #
-    # Qwen3-ASR (when enabled and loaded) handles final passes; Parakeet
-    # covers live drafts, the loading window, and any Qwen failure. Qwen has
-    # no progress callback, so cancellation is checked before inference; a
-    # completed result is always published.
+    # Scribe, online, makes the final text of files, and of dictations when
+    # the user chose that, while an API key is saved. Otherwise, and whenever
+    # the service cannot (no connection, a refused key, no answer in time, no
+    # words back), the Mac's own models do: Qwen3-ASR (when enabled and
+    # loaded) handles final passes; Parakeet covers live drafts, the loading
+    # window, and any Qwen failure. Qwen has no progress callback, so
+    # cancellation is checked before inference; a completed result is always
+    # published.
 
     def _check_cancel(self, current_pos, total_pos) -> None:
         del current_pos, total_pos
@@ -731,11 +767,53 @@ class DictationApp(rumps.App):
         # jargon are spelled; the replacement targets are exactly that list.
         return vocabulary_hint(self.config.replacements) if self.config.use_corrections else None
 
-    def _final_pass(self, qwen_pass, parakeet_pass, cancel_event: threading.Event, vocabulary: str | None) -> str:
+    def _vocabulary_terms(self) -> list[str]:
+        """The same list, as the online service takes it."""
+        return vocabulary_terms(self.config.replacements) if self.config.use_corrections else []
+
+    def _dictations_online(self) -> bool:
+        return self.config.online_dictations and self.online.has_key()
+
+    def _files_online(self) -> bool:
+        return self.config.online_files and self.online.has_key()
+
+    def _try_online(self, online_pass: Callable[[], str] | None) -> tuple[str, str]:
+        """What the online service heard and, when it could not be used, why
+        the Mac's own models take over. ("", "") when the service is not in
+        use for this recording or returned no words."""
+        if online_pass is None:
+            return "", ""
+        try:
+            heard = online_pass()
+        except online_transcription.Interrupted:
+            raise TranscriptionCancelled("Cancelled") from None
+        except online_transcription.OnlineUnavailable as exc:
+            self._push_status(LOCAL_FALLBACK_STATUS)
+            return "", str(exc)  # Logged where it was found.
+        except (TranscriptionCancelled, TranscriptionError):
+            raise
+        except Exception:
+            # Whatever else goes wrong on the way to the service must not cost
+            # the transcript: the Mac's models are loaded and have yet to be asked.
+            logger.exception("Online transcription failed unexpectedly; the models on this Mac take over")
+            self.online.note_problem(ONLINE_FAILED)
+            self._push_status(LOCAL_FALLBACK_STATUS)
+            return "", ONLINE_FAILED
+        if not heard:
+            logger.warning("The online service returned no text; trying the models on this Mac")
+        return heard, ""
+
+    def _final_pass(self, online_pass: Callable[[], str] | None, qwen_pass, parakeet_pass,
+                    cancel_event: threading.Event, vocabulary: str | None) -> FinalTranscript:
         """Which engine produces the final text. The draft stream must have
-        let go of Parakeet's encoder first; if it never does, only Qwen can
-        still produce a transcript."""
+        let go of Parakeet's encoder first; if it never does, only the online
+        service and Qwen can still produce a transcript."""
         encoder_free = self.transcriber.finish_drafts()
+        if cancel_event.is_set():
+            raise TranscriptionCancelled("Cancelled")
+        heard_online, online_problem = self._try_online(online_pass)
+        if heard_online:
+            return FinalTranscript(heard_online)
         if cancel_event.is_set():
             raise TranscriptionCancelled("Cancelled")
         heard: str | None = None  # What Qwen heard; None when it did not run or failed.
@@ -746,7 +824,7 @@ class DictationApp(rumps.App):
                 # Any Qwen failure falls back to the standard engine.
                 logger.error(f"High-accuracy transcription failed, falling back: {exc}")
         if heard and (not encoder_free or vocabulary is None or context_echo(heard, vocabulary) is not Echo.POSSIBLE):
-            return heard
+            return FinalTranscript(heard, online_problem)
         if cancel_event.is_set():
             raise TranscriptionCancelled("Cancelled")
         if not encoder_free:
@@ -754,32 +832,61 @@ class DictationApp(rumps.App):
                 raise TranscriptionError(ENGINE_STALLED)
             # Nothing else can listen and Qwen heard no speech: that is the
             # outcome, not a stalled engine.
-            return heard
+            return FinalTranscript(heard, online_problem)
         if heard:
             # Only vocabulary terms: the user said them, or Qwen repeated its
             # context over no speech. The standard engine hears which.
-            return heard if parakeet_pass() else ""
+            return FinalTranscript(heard if parakeet_pass() else "", online_problem)
         if heard is not None:
             logger.warning("High-accuracy model returned no text; trying the standard model")
-        return parakeet_pass()
+        return FinalTranscript(parakeet_pass(), online_problem)
 
-    def _final_transcribe_pcm(self, pcm_bytes: bytes) -> str:
+    def _final_transcribe_pcm(self, pcm_bytes: bytes) -> FinalTranscript:
         vocabulary = self._vocabulary_hint()
         return self._final_pass(
+            # A dictation is one voice: speakers are labelled in files only.
+            (lambda: self.online.transcribe_pcm(
+                pcm_bytes, vocabulary=self._vocabulary_terms(), label_speakers=False, cancelled=self._cancel_event))
+            if self._dictations_online() else None,
             lambda: self.qwen.transcribe_pcm(pcm_bytes, context=vocabulary),
             lambda: self.transcriber.transcribe_pcm(pcm_bytes, progress_callback=self._check_cancel),
             self._cancel_event,
             vocabulary,
         )
 
-    def _final_transcribe_file(self, path: str, progress_callback, cancel_event: threading.Event) -> str:
+    def _final_transcribe_file(self, path: str, progress_callback,
+                               cancel_event: threading.Event) -> FinalTranscript:
         vocabulary = self._vocabulary_hint()
+        if self._files_online():
+            # Decode once outside _try_online(): FFmpeg errors fail fast instead
+            # of blaming the service, and a fallback reuses the PCM already read.
+            pcm_bytes = read_media_pcm(path)
+            if cancel_event.is_set():
+                raise TranscriptionCancelled("Cancelled")
+            if not any(pcm_bytes):
+                self.transcriber.finish_drafts()
+                return FinalTranscript("")
+            return self._final_pass(
+                lambda: self.online.transcribe_pcm(
+                    pcm_bytes, vocabulary=self._vocabulary_terms(),
+                    label_speakers=self.config.label_speakers, cancelled=cancel_event),
+                lambda: self.qwen.transcribe_pcm(pcm_bytes, context=vocabulary),
+                lambda: self.transcriber.transcribe_pcm(pcm_bytes, progress_callback=progress_callback),
+                cancel_event,
+                vocabulary,
+            )
         return self._final_pass(
+            None,
             lambda: self.qwen.transcribe_file(path, context=vocabulary),
             lambda: self.transcriber.transcribe_file(path, progress_callback=progress_callback),
             cancel_event,
             vocabulary,
         )
+
+    def _say_local_fallback(self, problem: str) -> None:
+        """After a published transcript: say so when the Mac made it because the online service could not."""
+        if problem:
+            self._push_status(local_fallback_text(problem), revert_after=8)
 
     def _settle_spill(self, record, pcm_bytes: bytes, spilled: bool) -> AudioPlace:
         """After a dictation the audio lives in exactly one place: the
@@ -818,6 +925,7 @@ class DictationApp(rumps.App):
         place = AudioPlace.LOST
         stop_started = time.monotonic()
         inference_started: float | None = None
+        online_problem = ""
         try:
             pcm_bytes = self.recorder.stop()
             spilled = self.recorder.spill_holds_capture
@@ -844,7 +952,8 @@ class DictationApp(rumps.App):
             inference_started = time.monotonic()
             has_signal = any(pcm_bytes)
             if has_signal:
-                text = self._final_transcribe_pcm(pcm_bytes)
+                final = self._final_transcribe_pcm(pcm_bytes)
+                text, online_problem = final.text, final.online_problem
             else:
                 # Nothing to recognize, but a draft stream still has to be
                 # stopped or it would follow the next recording.
@@ -868,9 +977,10 @@ class DictationApp(rumps.App):
             raw_text = text
             result_text = self._publish_transcript(text, Source.MICROPHONE, "Live Dictation", session)
             outcome = RecordingStatus.DONE
-            result_message = self._capture_warning
-            if self._capture_warning:
-                self._push_status(self._capture_warning, revert_after=8)
+            # An interrupted microphone matters more than which engine listened.
+            result_message = self._capture_warning or (local_fallback_text(online_problem) if online_problem else "")
+            if result_message:
+                self._push_status(result_message, revert_after=8)
         except TranscriptionCancelled:
             outcome = RecordingStatus.CANCELLED
             result_message = f"Cancelled — {retention_text(place)}"
@@ -897,6 +1007,8 @@ class DictationApp(rumps.App):
             diagnostics["stop_to_result_seconds"] = time.monotonic() - stop_started
             if inference_started is not None:
                 diagnostics["recognition_seconds"] = time.monotonic() - inference_started
+            if online_problem:
+                diagnostics["online_problem"] = online_problem
             if record is not None:
                 try:
                     self.recordings.update(record.id, status=outcome, text=result_text,
@@ -913,6 +1025,8 @@ class DictationApp(rumps.App):
         # Release operation state on the UI thread, after queued result
         # callbacks. A new hotkey cannot race old completion callbacks.
         self._set_phase(Phase.IDLE)
+        if self._preferences_window is not None:
+            self._preferences_window.show_online_state()  # How the online service's last request went.
         self.record_menu.title = "Start Dictation"
         self.overlay_controller.set_transcribing(False)
         self.overlay_controller.set_queue_processing(False)
@@ -1007,15 +1121,16 @@ class DictationApp(rumps.App):
             self._push_status(f"{filename}: {pct}%")
 
         try:
-            text = self._final_transcribe_file(path, _progress, self._cancel_event)
-            if not text:
+            final = self._final_transcribe_file(path, _progress, self._cancel_event)
+            if not final.text:
                 self._push_status("Cancelled" if self._cancel_event.is_set() else "No speech detected",
                                   revert_after=5)
                 return
 
             # Same invariant as mic transcription: if transcribe_file returned
             # text, publish it even if cancel was requested mid-inference.
-            self._publish_transcript(text, Source.FILE, filename, session)
+            self._publish_transcript(final.text, Source.FILE, filename, session)
+            self._say_local_fallback(final.online_problem)
         except TranscriptionCancelled:
             self._push_status("Cancelled", revert_after=5)
         except TranscriptionError as exc:
@@ -1086,8 +1201,8 @@ class DictationApp(rumps.App):
                     # Tried now, so Recover Last Recording moves on to audio that has not been.
                     self.recordings.update(recording, status=RecordingStatus.FAILED, message="Silent recording")
                 raise TranscriptionError("Nothing to transcribe — this recording is silent")
-            text = self._final_transcribe_pcm(pcm_bytes)
-            if not text:
+            final = self._final_transcribe_pcm(pcm_bytes)
+            if not final.text:
                 cancelled = self._cancel_event.is_set()
                 if isinstance(recording, str) and not cancelled:
                     # It has been tried now, so Recover Last Recording moves
@@ -1098,7 +1213,7 @@ class DictationApp(rumps.App):
                                   else "No speech detected in this recording", revert_after=8)
                 return
 
-            published = self._publish_transcript(text, Source.RECOVERY, "Recovered Recording", session)
+            published = self._publish_transcript(final.text, Source.RECOVERY, "Recovered Recording", session)
             if isinstance(recording, Path):
                 # The unsaved recording becomes an ordinary one.
                 record = self.recordings.save(pcm_bytes)
@@ -1108,8 +1223,10 @@ class DictationApp(rumps.App):
                 recording_id = record.id
             else:
                 recording_id = recording
-            self.recordings.update(recording_id, status=RecordingStatus.DONE, text=published, raw_text=text,
-                                   message="")
+            fallback = local_fallback_text(final.online_problem) if final.online_problem else ""
+            self.recordings.update(recording_id, status=RecordingStatus.DONE, text=published, raw_text=final.text,
+                                   message=fallback)
+            self._say_local_fallback(final.online_problem)
         except TranscriptionCancelled:
             # The audio stays where it is: recovery can be retried.
             self._push_status("Cancelled", revert_after=5)
@@ -1197,6 +1314,8 @@ class DictationApp(rumps.App):
         # Export only items processed in this run; "done" items from earlier
         # runs were already exported and must not be duplicated.
         run_ids = {item.id for item in pending}
+        # Why the online service could not take each file the Mac transcribed in its place.
+        local_fallbacks: list[str] = []
 
         try:
             for index, item in enumerate(pending, start=1):
@@ -1218,7 +1337,7 @@ class DictationApp(rumps.App):
                 self._push_status(f"{prefix}{item.filename}")
 
                 try:
-                    text = self._final_transcribe_file(item.path, _progress, self._queue_cancel_event)
+                    final = self._final_transcribe_file(item.path, _progress, self._queue_cancel_event)
                 except TranscriptionCancelled:
                     self.queue.set_status(item.id, QueueStatus.CANCELLED)
                     self._refresh_queue_on_main()
@@ -1235,13 +1354,15 @@ class DictationApp(rumps.App):
                     self._refresh_queue_on_main()
                     continue
 
-                if not text:
+                if not final.text:
                     self.queue.set_status(item.id, QueueStatus.FAILED, error="No speech detected")
                     self._refresh_queue_on_main()
                     continue
 
-                self.queue.set_status(item.id, QueueStatus.DONE, result_text=text)
-                self.history_store.add_entry(Source.FILE, item.filename, text)
+                self.queue.set_status(item.id, QueueStatus.DONE, result_text=final.text)
+                if final.online_problem:
+                    local_fallbacks.append(final.online_problem)
+                self.history_store.add_entry(Source.FILE, item.filename, final.text)
                 self._refresh_queue_on_main()
 
             ran = [item for item in self.queue.items() if item.id in run_ids]
@@ -1255,10 +1376,10 @@ class DictationApp(rumps.App):
                 except ExportError as exc:
                     logger.error(f"Export failed: {exc}")
                     export_error = str(exc)
-            self._push_status(queue_run_summary(
+            self._push_status(with_local_fallbacks(queue_run_summary(
                 cancelled=self._queue_cancel_event.is_set(), exported=exported, export_error=export_error,
                 failures=[item.error for item in ran if item.status == QueueStatus.FAILED],
-            ), revert_after=5)
+            ), local_fallbacks), revert_after=8 if local_fallbacks else 5)
             self._refresh_history_on_main()
         finally:
             self._refresh_queue_on_main()
@@ -1411,6 +1532,36 @@ class DictationApp(rumps.App):
         elif name == "prefer_builtin_mic":
             self._microphone_settings_changed()
         self._show_settings_changed()
+
+    def online_key_saved(self) -> bool:
+        return self.online.has_key()
+
+    def online_problem(self) -> str:
+        """Why the service gave no transcript for the last recording sent to it; "" when it did, or it is not in use."""
+        return self.online.problem() if self._dictations_online() or self._files_online() else ""
+
+    def save_online_key(self, text: str) -> str | None:
+        """Keep the NanoGPT API key typed into Settings. Returns why it was not kept, or None."""
+        key = online_transcription.usable_key(text)
+        if key is None:
+            return online_transcription.KEY_PROBLEM
+        try:
+            self.online.save_key(key)
+        except OSError as exc:
+            logger.error(f"Could not save the NanoGPT API key: {exc}")
+            return "The key could not be saved on this Mac."
+        self._show_settings_changed()
+        return None
+
+    def remove_online_key(self) -> str | None:
+        """Delete the saved NanoGPT API key. Returns why it could not be removed, or None."""
+        try:
+            self.online.remove_key()
+        except OSError as exc:
+            logger.error(f"Could not remove the NanoGPT API key: {exc}")
+            return "The key could not be removed from this Mac."
+        self._show_settings_changed()
+        return None
 
     def replace_word_rules(self, rules: list[dict[str, str]]) -> bool:
         self.config.replacements = rules
@@ -1738,6 +1889,10 @@ class DictationApp(rumps.App):
         self._queue_cancel_event.set()
         self._start_cancel.set()
         self._paste_target.stop()
+        try:
+            self.online.close()
+        except Exception as exc:
+            logger.error(f"Online connection cleanup failed: {exc}")
 
         if self.hotkey_manager is not None:
             try:

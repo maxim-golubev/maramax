@@ -8,7 +8,8 @@ from AppKit import NSColor, NSFont, NSMakeRect, NSTextField, NSView
 # The menu's width. Every other item's title must fit inside it, or the menu
 # would widen for that item (tests/test_status_line.py measures them); then
 # no status, however long, changes the width: it wraps onto another line.
-WIDTH = 300
+# The widest title measures 300 pt on macOS 15 and 301 pt on macOS 27.
+WIDTH = 304
 # Where menu item titles start and end, so the status lines up with them.
 LEADING = 14
 TRAILING = 14

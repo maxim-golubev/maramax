@@ -22,6 +22,7 @@ def routing(high_accuracy=True, qwen_ready=True, encoder_free=True):
     controller.config = AppConfig(high_accuracy=high_accuracy)
     controller._cancel_event = threading.Event()
     controller.qwen = SimpleNamespace(is_ready=lambda: qwen_ready, transcribe_pcm=lambda pcm, context=None: "")
+    controller.online = SimpleNamespace(has_key=lambda: False)   # No API key: the Mac's models alone.
     controller.transcriber = SimpleNamespace(
         finish_drafts=lambda: encoder_free,
         transcribe_pcm=lambda pcm, progress_callback=None: "Standard words",
@@ -67,13 +68,13 @@ def test_the_capture_is_out_of_memory_before_the_cache_is_cleared(monkeypatch):
 
 
 def test_empty_high_accuracy_result_falls_back_without_loading_another_model():
-    assert routing()._final_transcribe_pcm(b"\x01\x02") == "Standard words"
+    assert routing()._final_transcribe_pcm(b"\x01\x02").text == "Standard words"
 
 
 def test_standard_engine_is_used_alone_when_high_accuracy_is_off():
     controller = routing(high_accuracy=False)
     controller.qwen.transcribe_pcm = lambda *_a, **_k: pytest.fail("Qwen must not run")
-    assert controller._final_transcribe_pcm(b"\x01\x02") == "Standard words"
+    assert controller._final_transcribe_pcm(b"\x01\x02").text == "Standard words"
 
 
 def test_cancel_before_inference_does_not_enter_a_model():
@@ -100,7 +101,7 @@ def test_stuck_draft_stream_is_rescued_by_the_other_engine_or_reported():
     rescued = routing(high_accuracy=False, encoder_free=False)
     rescued.qwen.transcribe_pcm = lambda pcm, context=None: "Rescued words"
     rescued.transcriber.transcribe_pcm = lambda *_a, **_k: pytest.fail("the stuck encoder must not be used")
-    assert rescued._final_transcribe_pcm(b"\x01\x02") == "Rescued words"
+    assert rescued._final_transcribe_pcm(b"\x01\x02").text == "Rescued words"
     stranded = routing(qwen_ready=False, encoder_free=False)
     stranded.transcriber.transcribe_pcm = lambda *_a, **_k: pytest.fail("the stuck encoder must not be used")
     with pytest.raises(transcription.TranscriptionError, match=f"^{re.escape(transcription.ENGINE_STALLED)}$"):
@@ -111,12 +112,12 @@ def test_vocabulary_alone_stands_only_if_the_standard_engine_also_hears_speech()
     controller = routing()
     controller.config.replacements = [{"heard": "mara max", "replacement": "Maramax"}]
     controller.qwen.transcribe_pcm = lambda pcm, context=None: "Maramax."
-    assert controller._final_transcribe_pcm(b"\x01\x02") == "Maramax."    # The user said it.
+    assert controller._final_transcribe_pcm(b"\x01\x02").text == "Maramax."    # The user said it.
     controller.transcriber.transcribe_pcm = lambda *_a, **_k: ""
-    assert controller._final_transcribe_pcm(b"\x01\x02") == ""            # Context repeated over no speech.
+    assert controller._final_transcribe_pcm(b"\x01\x02").text == ""            # Context repeated over no speech.
     controller.qwen.transcribe_pcm = lambda pcm, context=None: "Maramax is ready."
     controller.transcriber.transcribe_pcm = lambda *_a, **_k: pytest.fail("a sentence needs no second opinion")
-    assert controller._final_transcribe_pcm(b"\x01\x02") == "Maramax is ready."
+    assert controller._final_transcribe_pcm(b"\x01\x02").text == "Maramax is ready."
 
 
 def test_an_echo_is_never_reported_as_a_stalled_engine():
@@ -124,9 +125,9 @@ def test_an_echo_is_never_reported_as_a_stalled_engine():
     controller.config.replacements = [{"heard": "mara max", "replacement": "Maramax"}]
     controller.transcriber.transcribe_pcm = lambda *_a, **_k: pytest.fail("the stuck encoder must not be used")
     controller.qwen.transcribe_pcm = lambda pcm, context=None: ""            # An echo, already discarded.
-    assert controller._final_transcribe_pcm(b"\x01\x02") == ""
+    assert controller._final_transcribe_pcm(b"\x01\x02").text == ""
     controller.qwen.transcribe_pcm = lambda pcm, context=None: "Maramax."    # Nothing can check it: it stands.
-    assert controller._final_transcribe_pcm(b"\x01\x02") == "Maramax."
+    assert controller._final_transcribe_pcm(b"\x01\x02").text == "Maramax."
 
 
 def test_high_accuracy_pass_is_given_the_users_vocabulary():
@@ -134,10 +135,200 @@ def test_high_accuracy_pass_is_given_the_users_vocabulary():
     controller.config.replacements = [{"heard": "mara max", "replacement": "Maramax"}]
     seen = []
     controller.qwen.transcribe_pcm = lambda pcm, context=None: seen.append(context) or "ok"
-    assert controller._final_transcribe_pcm(b"\x01\x02") == "ok"
+    assert controller._final_transcribe_pcm(b"\x01\x02").text == "ok"
     controller.config.use_corrections = False
     controller._final_transcribe_pcm(b"\x01\x02")
     assert seen == ["Vocabulary: Maramax.", None]
+
+
+def online_routing(heard="Online words", **kwargs):
+    """routing(), with an API key saved, dictations sent online as files
+    are, and a service that answers `heard` (or raises it)."""
+    controller = routing(**kwargs)
+    controller.config.online_dictations = True
+    controller.statuses = []
+    controller._push_status = lambda message, revert_after=0: controller.statuses.append(message)
+    controller.sent = []
+    controller.noted_problems = []
+
+    def transcribe_pcm(pcm, vocabulary, label_speakers, cancelled):
+        controller.sent.append((pcm, vocabulary, label_speakers, cancelled))
+        if isinstance(heard, Exception):
+            raise heard
+        return heard
+
+    controller.online = SimpleNamespace(
+        has_key=lambda: True, transcribe_pcm=transcribe_pcm, note_problem=controller.noted_problems.append)
+    return controller
+
+
+def test_the_online_service_makes_a_dictations_final_text_when_asked_to():
+    controller = online_routing(high_accuracy=True)
+    stopped = []
+    controller.transcriber.finish_drafts = lambda: stopped.append("drafts") or True
+    controller.transcriber.transcribe_pcm = lambda *_a, **_k: pytest.fail("the Mac's model must not run")
+    controller.qwen.transcribe_pcm = lambda *_a, **_k: pytest.fail("the Mac's model must not run")
+    controller.config.replacements = [{"heard": "mara max", "replacement": "Maramax"}]
+    final = controller._final_transcribe_pcm(b"\x01\x02")
+    assert final.text == "Online words" and final.online_problem == ""
+    assert stopped == ["drafts"]                             # Or the draft stream would follow the next recording.
+    # The user's spellings go along; a dictation is one voice, so no speaker labels.
+    assert controller.sent == [(b"\x01\x02", ["Maramax"], False, controller._cancel_event)]
+    assert controller.statuses == []
+    controller.config.use_corrections = False
+    controller._final_transcribe_pcm(b"\x01\x02")
+    assert controller.sent[-1][1] == []
+
+
+def test_without_a_key_or_with_the_setting_off_nothing_is_sent():
+    controller = online_routing(high_accuracy=False)
+    controller.config.online_dictations = False
+    final = controller._final_transcribe_pcm(b"\x01\x02")
+    assert final.text == "Standard words" and final.online_problem == ""
+    assert controller.sent == []
+    controller.config.online_dictations = True
+    controller.online.has_key = lambda: False
+    controller.transcriber.transcribe_file = lambda path, progress_callback=None: "Standard words"
+    assert controller._final_transcribe_pcm(b"\x01\x02").text == "Standard words"
+    assert controller._final_transcribe_file("/media/meeting.m4a", None, threading.Event()).text == "Standard words"
+    assert controller.sent == []
+
+
+def test_as_installed_a_key_sends_files_online_and_keeps_dictations_on_the_mac(monkeypatch):
+    from parakeet_dictation import app as module
+    from parakeet_dictation.config import AppConfig
+
+    controller = online_routing(high_accuracy=False)
+    controller.transcriber.transcribe_file = lambda path, progress_callback=None: "Standard words"
+    controller.config.online_files = AppConfig().online_files
+    controller.config.online_dictations = AppConfig().online_dictations
+    monkeypatch.setattr(module, "read_media_pcm", lambda path: b"\x03\x04" * 50)
+    assert controller._final_transcribe_pcm(b"\x01\x02").text == "Standard words"
+    assert controller._final_transcribe_file("/media/meeting.m4a", None, threading.Event()).text == "Online words"
+    # Each kind has its own setting.
+    controller.config.online_files = False
+    assert controller._final_transcribe_file("/media/meeting.m4a", None, threading.Event()).text == "Standard words"
+
+
+def test_the_mac_transcribes_when_the_service_cannot_and_the_reason_is_kept():
+    from parakeet_dictation import app as module
+    from parakeet_dictation.online_transcription import OnlineUnavailable
+
+    controller = online_routing(OnlineUnavailable("NanoGPT could not be reached"), high_accuracy=False)
+    final = controller._final_transcribe_pcm(b"\x01\x02")
+    assert final.text == "Standard words" and final.online_problem == "NanoGPT could not be reached"
+    assert controller.statuses == [module.LOCAL_FALLBACK_STATUS]
+    assert module.local_fallback_text(final.online_problem) == (
+        "Transcribed on this Mac — NanoGPT could not be reached")
+    # The high-accuracy model, when it is the one chosen for this Mac, is the one that takes over.
+    controller = online_routing(OnlineUnavailable("the NanoGPT balance is used up"), high_accuracy=True)
+    controller.qwen.transcribe_pcm = lambda pcm, context=None: "High-accuracy words"
+    assert controller._final_transcribe_pcm(b"\x01\x02").text == "High-accuracy words"
+    # The next dictation that goes through says nothing of the last one's trouble.
+    controller.online.transcribe_pcm = lambda *_args, **_kwargs: "Online words"
+    final = controller._final_transcribe_pcm(b"\x01\x02")
+    assert final.text == "Online words" and final.online_problem == ""
+
+
+def test_no_words_from_the_service_are_checked_by_the_mac_without_calling_it_a_problem():
+    controller = online_routing("", high_accuracy=False)
+    final = controller._final_transcribe_pcm(b"\x01\x02")
+    assert final.text == "Standard words" and final.online_problem == "" and controller.statuses == []
+    controller.transcriber.transcribe_pcm = lambda *_a, **_k: ""
+    assert controller._final_transcribe_pcm(b"\x01\x02").text == ""         # Both heard nothing: no speech.
+
+
+def test_cancelling_the_wait_for_the_service_starts_no_other_engine():
+    from parakeet_dictation.online_transcription import Interrupted, OnlineUnavailable
+
+    controller = online_routing(Interrupted(), high_accuracy=False)
+    controller.transcriber.transcribe_pcm = lambda *_a, **_k: pytest.fail("no model after cancel")
+    with pytest.raises(transcription.TranscriptionCancelled):
+        controller._final_transcribe_pcm(b"\x01\x02")
+    # Esc while the service was failing: still a cancel, not a fallback.
+    controller = online_routing(high_accuracy=False)
+    controller.transcriber.transcribe_pcm = lambda *_a, **_k: pytest.fail("no model after cancel")
+
+    def fail_as_esc_is_pressed(*_args, **_kwargs):
+        controller._cancel_event.set()
+        raise OnlineUnavailable("NanoGPT did not answer in time")
+
+    controller.online.transcribe_pcm = fail_as_esc_is_pressed
+    with pytest.raises(transcription.TranscriptionCancelled):
+        controller._final_transcribe_pcm(b"\x01\x02")
+
+
+def test_a_defect_on_the_way_to_the_service_does_not_cost_the_transcript():
+    from parakeet_dictation import app as module
+
+    controller = online_routing(RuntimeError("the encoder gave up"), high_accuracy=False)
+    final = controller._final_transcribe_pcm(b"\x01\x02")
+    assert final.text == "Standard words" and final.online_problem == module.ONLINE_FAILED
+    assert controller.noted_problems == [module.ONLINE_FAILED]             # Settings sees the same reason as the bar.
+    assert controller.statuses == [module.LOCAL_FALLBACK_STATUS]
+    # A cancel or media error raised from inside the pass is never masked as an online failure.
+    controller = online_routing(transcription.TranscriptionCancelled("Cancelled"), high_accuracy=False)
+    controller.transcriber.transcribe_pcm = lambda *_a, **_k: pytest.fail("no model after cancel")
+    with pytest.raises(transcription.TranscriptionCancelled):
+        controller._final_transcribe_pcm(b"\x01\x02")
+    controller = online_routing(transcription.TranscriptionError("FFmpeg could not read the file"), high_accuracy=False)
+    controller.transcriber.transcribe_pcm = lambda *_a, **_k: pytest.fail("no fallback on media error")
+    with pytest.raises(transcription.TranscriptionError, match="FFmpeg could not read the file"):
+        controller._final_transcribe_pcm(b"\x01\x02")
+
+
+def test_the_service_still_answers_when_the_draft_stream_is_stuck():
+    controller = online_routing(qwen_ready=False, encoder_free=False)
+    controller.transcriber.transcribe_pcm = lambda *_a, **_k: pytest.fail("the stuck encoder must not be used")
+    assert controller._final_transcribe_pcm(b"\x01\x02").text == "Online words"
+
+
+def test_a_file_goes_to_the_service_as_pcm_with_speakers_labelled_only_when_asked(monkeypatch):
+    from parakeet_dictation import app as module
+    from parakeet_dictation.online_transcription import OnlineUnavailable
+
+    conversions = []
+
+    def decode(path):
+        conversions.append(path)
+        assert path == "/media/meeting.m4a"
+        return b"\x03\x04" * 50
+
+    monkeypatch.setattr(module, "read_media_pcm", decode)
+    controller = online_routing("Speaker 1: Hello.")
+    controller.transcriber.transcribe_file = lambda *_a, **_k: pytest.fail("the Mac's model must not run")
+    cancel = threading.Event()
+    final = controller._final_transcribe_file("/media/meeting.m4a", None, cancel)
+    assert final.text == "Speaker 1: Hello." and final.online_problem == ""
+    assert controller.sent == [(b"\x03\x04" * 50, [], False, cancel)]
+    controller.config.label_speakers = True
+    controller._final_transcribe_file("/media/meeting.m4a", None, cancel)
+    assert controller.sent[-1][2] is True
+    # When the service cannot take it, the Mac reuses the PCM already decoded — FFmpeg runs once, not twice.
+    conversions.clear()
+    controller.online.transcribe_pcm = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        OnlineUnavailable("NanoGPT did not answer in time"))
+    controller.qwen.transcribe_pcm = lambda pcm, context=None: ""
+    controller.transcriber.transcribe_pcm = lambda pcm, progress_callback=None: "Standard words"
+    final = controller._final_transcribe_file("/media/meeting.m4a", None, cancel)
+    assert final.text == "Standard words" and final.online_problem == "NanoGPT did not answer in time"
+    assert conversions == ["/media/meeting.m4a"]
+
+
+def test_a_file_conversion_failure_or_silence_does_not_blame_or_call_the_online_service(monkeypatch):
+    from parakeet_dictation import app as module
+
+    controller = online_routing("Online words", high_accuracy=False)
+    controller.transcriber.transcribe_pcm = lambda *_a, **_k: pytest.fail("must not run after FFmpeg failure")
+    monkeypatch.setattr(module, "read_media_pcm", lambda _path: (_ for _ in ()).throw(
+        transcription.TranscriptionError("FFmpeg could not read the file")))
+    with pytest.raises(transcription.TranscriptionError, match="FFmpeg could not read the file"):
+        controller._final_transcribe_file("/media/broken.m4a", None, threading.Event())
+    assert controller.sent == [] and controller.statuses == [] and controller.noted_problems == []
+    # Digital silence is not uploaded to the paid service either.
+    monkeypatch.setattr(module, "read_media_pcm", lambda _path: bytes(32000))
+    final = controller._final_transcribe_file("/media/silent.m4a", None, threading.Event())
+    assert final.text == "" and final.online_problem == "" and controller.sent == []
 
 
 def test_failed_model_download_can_be_retried_without_duplicate_loads(monkeypatch):

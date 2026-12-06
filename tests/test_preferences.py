@@ -25,6 +25,7 @@ delegate = SimpleNamespace(
     updates=SimpleNamespace(status_text=lambda: "This is the newest version.", can_check=lambda: True),
     current_shortcut=lambda: DEFAULT_DICTATE, choose_shortcut=lambda key, modifiers: None,
     pause_shortcut=lambda: None, resume_shortcut=lambda: None, paste_permitted=lambda: False,
+    online_key_saved=lambda: False, online_problem=lambda: "",
 )
 def replace_word_rules(rules):
     config.replacements = rules
@@ -232,6 +233,61 @@ config.high_accuracy = True
 panel.refresh()
 assert str(panel.model_status.stringValue()) == "Speech model ready. Loading the high-accuracy model."
 config.high_accuracy = False
+# The online service's API key: typed as dots, saved through the app, and not left on screen.
+key_state = {"saved": False, "problem": ""}
+key_saves = []
+delegate.online_key_saved = lambda: key_state["saved"]
+delegate.online_problem = lambda: key_state["problem"]
+def save_online_key(text):
+    key_saves.append(text)
+    if " " in text.strip():
+        return "That is not an API key. Paste it as NanoGPT shows it, without spaces."
+    key_state["saved"] = True
+delegate.save_online_key = save_online_key
+delegate.remove_online_key = lambda: key_state.update(saved=False)
+def online_note():
+    return str(panel.online_note.stringValue())
+panel.refresh()
+assert panel.online_key.isKindOfClass_(__import__("AppKit").NSSecureTextField)
+assert online_note().startswith("No key saved, so this Mac transcribes.") and not panel.online_key_remove.isEnabled()
+panel.saveOnlineKey_(None)                                    # Nothing typed: nothing to save.
+assert key_saves == []
+panel.online_key.setStringValue_("two words")
+panel.saveOnlineKey_(None)
+assert key_saves == ["two words"] and online_note() == (
+    "\ufffc That is not an API key. Paste it as NanoGPT shows it, without spaces.")
+assert str(panel.online_key.stringValue()) == "two words"     # Kept, to be put right.
+# Closing Settings drops an unsaved typo so it never shadows real service errors on reopen.
+panel.windowWillClose_(None)
+assert str(panel.online_key.stringValue()) == "" and panel._key_problem is None
+panel.online_key.setStringValue_("two words")
+panel.saveOnlineKey_(None)
+panel.online_key.setStringValue_("")
+panel.saveOnlineKey_(None)                                    # Clearing the field and pressing Return clears the error.
+assert panel._key_problem is None
+panel.online_key.setStringValue_("sk-nano-abc")
+panel.saveOnlineKey_(None)
+assert key_saves[-1] == "sk-nano-abc" and str(panel.online_key.stringValue()) == ""
+assert online_note() == "\ufffc A key is saved on this Mac. Paste another to replace it."
+assert panel.online_key_remove.isEnabled()
+# A long fallback note wraps to two lines and resizes the Advanced tab without needing refresh().
+panel.show_tab(3)
+height_one_line = panel.panel.frame().size.height
+key_state["problem"] = "NanoGPT is taking no more requests for now"
+panel.show_online_state()
+assert online_note() == "\ufffc The last recording was transcribed on this Mac: NanoGPT is taking no more requests for now."
+assert panel.panel.frame().size.height > height_one_line
+key_state["problem"] = ""
+panel.show_online_state()
+assert abs(panel.panel.frame().size.height - height_one_line) < 0.5
+panel.show_tab(0)
+# A failed key removal is shown inline, like a failed save.
+delegate.remove_online_key = lambda: "The key could not be removed from this Mac."
+panel.removeOnlineKey_(None)
+assert online_note() == "\ufffc The key could not be removed from this Mac."
+delegate.remove_online_key = lambda: key_state.update(saved=False) or None
+panel.removeOnlineKey_(None)
+assert online_note().startswith("No key saved") and not panel.online_key_remove.isEnabled()
 # The guide and clearing history are a click away, in General and Advanced.
 opened = []
 delegate.show_welcome = lambda: opened.append("welcome")
@@ -385,6 +441,13 @@ panel.show_tab(1)
 content.layoutSubtreeIfNeeded()
 refresh = panel.device_picker.superview().views()[-1]
 assert abs(visible(refresh).origin.x + visible(refresh).size.width - (MARGIN + CONTENT_WIDTH)) < 0.5
+# On the Advanced tab the key's row ends there too, and its field starts under its checkbox's title.
+panel.show_tab(3)
+content.layoutSubtreeIfNeeded()
+remove_key = panel.online_key_remove
+assert abs(visible(remove_key).origin.x + visible(remove_key).size.width - (MARGIN + CONTENT_WIDTH)) < 0.5
+from parakeet_dictation.preferences import CHECKBOX_INDENT
+assert abs(visible(panel.online_key).origin.x - (MARGIN + CHECKBOX_INDENT)) < 0.5
 panel.show_tab(2)
 # The window grows with the Words page: a long Try it result is never cut off.
 editor.trial.setStringValue_("alpha beta gamma " * 30)
@@ -394,3 +457,15 @@ assert abs(panel.pages[2].frame().origin.y - MARGIN) < 1, panel.pages[2].frame()
 '''
     result = subprocess.run([sys.executable, "-c", script, str(tmp_path)], capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr[-1500:]
+
+
+def test_online_notice_orders_key_error_then_last_problem_then_saved_state():
+    from parakeet_dictation.layout import Notice
+    from parakeet_dictation.preferences import _KEY_SAVED_NOTE, _NO_KEY_NOTE, online_notice
+
+    assert online_notice(key_saved=False, key_problem=None, last_problem="") == (None, _NO_KEY_NOTE)
+    assert online_notice(key_saved=True, key_problem=None, last_problem="") == (Notice.ALLOWED, _KEY_SAVED_NOTE)
+    assert online_notice(key_saved=True, key_problem=None, last_problem="NanoGPT could not be reached") == (
+        Notice.WARNING, "The last recording was transcribed on this Mac: NanoGPT could not be reached.")
+    assert online_notice(key_saved=True, key_problem="Not a key.", last_problem="NanoGPT could not be reached") == (
+        Notice.WARNING, "Not a key.")

@@ -129,10 +129,10 @@ def apply_replacements(text: str, rules: list[dict[str, str]]) -> str:
     return pattern.sub(replace, unicodedata.normalize("NFC", text))
 
 
-def vocabulary_hint(rules: list[dict[str, str]], limit: int = 50) -> str | None:
-    """The spellings the user asked for, phrased for a recognizer that accepts
-    context. Only plain names and terms qualify: the recognizer may repeat
-    its context, so snippets, addresses, and lists must never be in it."""
+def vocabulary_terms(rules: list[dict[str, str]]) -> list[str]:
+    """The spellings the user asked for, for a recognizer that can be told
+    them. Only plain names and terms qualify: a recognizer may repeat what it
+    is told, so snippets, addresses, and lists must never be among them."""
     terms: list[str] = []
     for rule in normalize_rules(rules):
         term = rule["replacement"]
@@ -141,4 +141,10 @@ def vocabulary_hint(rules: list[dict[str, str]], limit: int = 50) -> str | None:
                 and re.search(r"[^\W\d_]", term)  # A name has a letter in it; a phone number does not.
                 and term.casefold() not in {t.casefold() for t in terms}):
             terms.append(term)
+    return terms
+
+
+def vocabulary_hint(rules: list[dict[str, str]], limit: int = 50) -> str | None:
+    """vocabulary_terms(), phrased for a recognizer that accepts context."""
+    terms = vocabulary_terms(rules)
     return f"Vocabulary: {', '.join(terms[:limit])}." if terms else None

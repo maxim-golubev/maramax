@@ -120,8 +120,9 @@ class WelcomeController(NSObject):
         self.model_status = small_text("", CONTENT_WIDTH)
         return stack([
             self._title("Welcome to Maramax", 20),
-            self._body("Dictation that runs entirely on this Mac. Press a shortcut, speak, press it again, and the "
-                       "text is ready to paste. Nothing you say leaves your computer."),
+            self._body("Dictation that runs on this Mac. Press a shortcut, speak, press it again, and the text is "
+                       "ready to paste. Nothing you say leaves your computer unless you choose online "
+                       "transcription in Settings."),
             self.model_status,
         ], spacing=12)
 
